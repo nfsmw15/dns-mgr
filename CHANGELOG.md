@@ -5,6 +5,11 @@ Alle wichtigen Änderungen an dns-mgr werden in dieser Datei dokumentiert.
 Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 das Projekt folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.4] - 2026-12-20
+
+### Behoben
+- **`remove` ließ bei Subdomains die DNS-Records stehen.** Der Befehl prüfte nur, ob es eine eigene Zone mit dem Namen der Domain gibt (z.B. `mdm.nfsmw15.de`). Liegt die Subdomain in einer übergeordneten Zone (`nfsmw15.de`), meldete er „Zone nicht gefunden“, und A/AAAA blieben stehen. Traefik-Config und pfSense-Override wurden dagegen korrekt entfernt. Jetzt werden in diesem Fall die A/AAAA-Records der Subdomain und von `www.<sub>` aus der übergeordneten Zone gelöscht, wie beim Aufräumen in `hestia-sync`. Die übergeordnete Zone und andere Records auf dem Namen bleiben erhalten. Die Rückfrage nennt jetzt, was genau gelöscht wird.
+
 ## [0.8.3] - 2026-12-20
 
 ### Hinzugefügt

@@ -19,7 +19,7 @@
 # Ort:    /usr/local/bin/dns-mgr  (LXC 120 / Traefik)
 # Rechte: chmod 750, chown root:root
 #
-# Version: 0.8.3
+# Version: 0.8.4
 # Abhängigkeiten: curl, jq, openssl, inotifywait (inotify-tools), ssh, scp
 # =============================================================================
 set -euo pipefail
@@ -1482,22 +1482,42 @@ cmd_remove() {
   domain="${domain#http://}"
   domain="${domain%/}"
 
+  # Eigene Zone oder Subdomain in einer übergeordneten Zone (z.B.
+  # mdm.example.com in example.com)? Bei einer Subdomain darf nicht die
+  # Zone gelöscht werden, sondern nur ihre eigenen Records.
+  local rm_zone; rm_zone=$(get_zone_for_domain "$domain")
+  local sub=""
+  [[ -n "$rm_zone" && "$rm_zone" != "$domain" ]] && sub="${domain%.${rm_zone}}"
+
   if [[ $force -eq 0 ]]; then
-    read -r -p "Zone ${domain} und Traefik-Config löschen? [j/N] " confirm
+    local what="Zone ${domain}"
+    [[ -n "$sub" ]] && what="A/AAAA-Records von ${domain} (Zone ${rm_zone})"
+    [[ -z "$rm_zone" ]] && what="(keine DNS-Zone gefunden)"
+    read -r -p "${what} und Traefik-Config löschen? [j/N] " confirm
     [[ "$confirm" != "j" && "$confirm" != "J" ]] && { log "Abgebrochen"; exit 0; }
   fi
 
   # Split-DNS Override vor Zone-Löschung entfernen (Zone wird noch für Lookup benötigt)
   if pfsense_configured; then
-    local rm_zone; rm_zone=$(get_zone_for_domain "$domain")
-    [[ -z "$rm_zone" ]] && rm_zone="$domain"
-    pfsense_delete_override "$domain" "$rm_zone"
+    pfsense_delete_override "$domain" "${rm_zone:-$domain}"
   fi
 
-  if zone_exists "$domain"; then
+  if [[ -z "$rm_zone" ]]; then
+    log "Keine DNS-Zone für ${domain} gefunden"
+  elif [[ -z "$sub" ]]; then
     pdns_delete_zone "$domain"; log "Zone ${domain} gelöscht"
   else
-    log "Zone ${domain} nicht gefunden"
+    # Gleiche Records wie beim Aufräumen in hestia-sync: A/AAAA der
+    # Subdomain und von www.<sub> (legt add-web bei Subdomains mit an).
+    # Andere Records auf dem Namen (TXT, SRV, CNAME, ...) bleiben stehen.
+    local n t
+    for n in "$sub" "www.${sub}"; do
+      for t in A AAAA; do
+        delete_record "$rm_zone" "$n" "$t" \
+          || warn "Record ${n}.${rm_zone} ${t} konnte nicht gelöscht werden"
+      done
+    done
+    log "DNS-Records von ${domain} aus Zone ${rm_zone} gelöscht"
   fi
 
   remove_traefik_config "$(safe_name "$domain")"
