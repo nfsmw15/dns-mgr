@@ -19,7 +19,7 @@
 # Ort:    /usr/local/bin/dns-mgr  (LXC 120 / Traefik)
 # Rechte: chmod 750, chown root:root
 #
-# Version: 0.10.0
+# Version: 0.10.1
 # Abhängigkeiten: curl, jq, openssl, inotifywait (inotify-tools), ssh, scp
 # =============================================================================
 set -euo pipefail
@@ -1526,10 +1526,10 @@ cmd_remove() {
   [[ -n "$rm_zone" && "$rm_zone" != "$domain" ]] && sub="${domain%.${rm_zone}}"
 
   if [[ $force -eq 0 ]]; then
-    local what="Zone ${domain}"
-    [[ -n "$sub" ]] && what="A/AAAA-Records von ${domain} (Zone ${rm_zone})"
-    [[ -z "$rm_zone" ]] && what="(keine DNS-Zone gefunden)"
-    read -r -p "${what} und Traefik-Config löschen? [j/N] " confirm
+    local question="Zone ${domain} und Traefik-Config löschen?"
+    [[ -n "$sub" ]] && question="A/AAAA-Records von ${domain} (in Zone ${rm_zone}) und Traefik-Config löschen?"
+    [[ -z "$rm_zone" ]] && question="Keine DNS-Zone für ${domain} gefunden. Nur die Traefik-Config löschen?"
+    read -r -p "${question} [j/N] " confirm
     [[ "$confirm" != "j" && "$confirm" != "J" ]] && { log "Abgebrochen"; exit 0; }
   fi
 
@@ -2632,6 +2632,13 @@ cmd_notify_test() {
 
 menu_init() {
   MENU_SELF=$(readlink -f "${BASH_SOURCE[0]}")
+  # whiptail kann Umlaute und Pfeile nur mit UTF-8-Locale zeichnen. Viele
+  # SSH-Sitzungen laufen mit LANG=C/POSIX — dann fehlen solche Texte oder
+  # erscheinen als Bytesalat. C.UTF-8 ist auf Debian/Ubuntu immer vorhanden.
+  if [[ "$(locale charmap 2>/dev/null)" != "UTF-8" ]] \
+      && locale -a 2>/dev/null | grep -qiE '^c\.utf-?8$'; then
+    export LC_ALL=C.UTF-8
+  fi
   local lines cols
   lines=$(tput lines 2>/dev/null || echo 24)
   cols=$(tput cols 2>/dev/null || echo 80)
@@ -2661,9 +2668,15 @@ menu_quote() {
 }
 
 # dns-mgr-Befehl nach Bestätigung im Terminal ausführen
+# Optional: MENU_RUN_INFO = Erklärung über dem Befehl, MENU_RUN_DEFAULTNO=1
+# = "Nein" vorauswählen (für folgenschwere Aktionen)
 menu_run() {
   local cmdline; cmdline="dns-mgr $(menu_quote "$@")"
-  wt --yesno "Dieser Befehl wird ausgeführt:"$'\n\n'"${cmdline}"$'\n\n'"Ausführen?" 18 "$MENU_W" || return 1
+  local text="" yn_opts=()
+  [[ -n "${MENU_RUN_INFO:-}" ]] && text="${MENU_RUN_INFO}"$'\n\n'
+  text+="Dieser Befehl wird ausgeführt:"$'\n\n'"${cmdline}"$'\n\n'"Ausführen?"
+  [[ "${MENU_RUN_DEFAULTNO:-0}" == 1 ]] && yn_opts+=(--defaultno)
+  wt "${yn_opts[@]}" --yesno "$text" 20 "$MENU_W" || return 1
   clear || true
   echo "\$ ${cmdline}"; echo
   local rc=0
@@ -2766,7 +2779,7 @@ menu_service_edit() {
       back     "← Abbrechen"
     )
     sel=$(WT_TITLE="Dienst ändern: ${domain}" wt --default-item "$sel" --menu \
-      "Wert auswählen und ändern. Geänderte Werte sind mit * markiert. Zum Schluss 'Änderungen übernehmen'." \
+      "Wert wählen und ändern (* = geändert), dann übernehmen." \
       "$MENU_H" "$MENU_W" "$MENU_LH" "${items[@]}") || return 0
 
     case "$sel" in
@@ -2892,7 +2905,7 @@ menu_service_add() {
       )
     fi
     local opts
-    opts=$(wt --separate-output --checklist "Zusätzliche Optionen (Leertaste = auswählen, Enter = weiter). Meist ist nichts davon nötig." \
+    opts=$(wt --separate-output --checklist "Zusatzoptionen (Leertaste = an/aus, Enter = weiter):" \
       "$MENU_H" "$MENU_W" "$MENU_LH" "${checks[@]}") || return 0
     local o
     while IFS= read -r o; do
@@ -2928,8 +2941,21 @@ menu_remove() {
     domain=$(wt_input "Domain:") || return 0
     [[ -z "$domain" ]] && return 0
   fi
-  # remove fragt im Terminal selbst nach und nennt, was genau gelöscht wird
-  menu_run remove "$domain" || true
+  # Die Rückfrage stellt das Menü selbst (als Dialog statt als Textzeile im
+  # Terminal) und sagt dabei, was genau gelöscht wird — remove läuft dann
+  # mit --force. Gleiche Fallunterscheidung wie in cmd_remove.
+  local rm_zone what defaultno=0
+  rm_zone=$(get_zone_for_domain "$domain" 2>/dev/null || true)
+  if [[ -z "$rm_zone" ]]; then
+    what="Für ${domain} gibt es keine DNS-Zone. Gelöscht wird nur die Traefik-Config."
+  elif [[ "$rm_zone" == "$domain" ]]; then
+    what="ACHTUNG: Die komplette DNS-Zone ${domain} wird gelöscht, mit allen Records (auch Mail, SRV, TXT, Subdomains). Dazu die Traefik-Configs der Domain."
+    defaultno=1
+  else
+    what="Gelöscht werden die A/AAAA-Records von ${domain} und www.${domain} in der Zone ${rm_zone} sowie die Traefik-Config. Die Zone ${rm_zone} selbst bleibt erhalten."
+  fi
+  pfsense_configured && what+=" Ein Split-DNS-Eintrag in der pfSense wird ebenfalls entfernt."
+  MENU_RUN_INFO="$what" MENU_RUN_DEFAULTNO="$defaultno" menu_run remove "$domain" --force || true
 }
 
 # ── Cert-Targets ─────────────────────────────────────────────────────────────
@@ -3018,7 +3044,7 @@ menu_cert_edit() {
 
   while true; do
     sel=$(WT_TITLE="Cert-Target ändern: ${name}" wt --default-item "$sel" --menu \
-      "Wert auswählen und ändern. Geänderte Werte sind mit * markiert." "$MENU_H" "$MENU_W" "$MENU_LH" \
+      "Wert wählen und ändern (* = geändert), dann übernehmen." "$MENU_H" "$MENU_W" "$MENU_LH" \
       domain "$(menu_mark "$n_domain" "$c_domain")Domain:      ${n_domain}" \
       host   "$(menu_mark "$n_host" "$c_host")Host:        ${n_host:-lokal}" \
       cert   "$(menu_mark "$n_cert" "$c_cert")Zertifikat:  ${n_cert}" \
@@ -3069,7 +3095,7 @@ menu_certs() {
   local sel="list" name
   while true; do
     sel=$(WT_TITLE="Cert-Targets" wt --default-item "$sel" --menu \
-      "Cert-Targets: Ziele, auf die dns-mgr Zertifikate aus Traefik kopiert (z.B. Mailcow, Mumble, coturn)." \
+      "Ziele, auf die Zertifikate aus Traefik kopiert werden." \
       "$MENU_H" "$MENU_W" "$MENU_LH" \
       list   "Targets anzeigen" \
       add    "Target anlegen" \
@@ -3134,23 +3160,37 @@ cmd_menu() {
   local sel="svc-edit"
   while true; do
     sel=$(WT_TITLE="Hauptmenü" wt --default-item "$sel" --menu \
-      "Was möchtest du tun? (Pfeiltasten + Enter, ESC = zurück)" "$MENU_H" "$MENU_W" "$MENU_LH" \
+      "Was möchtest du tun? (Pfeiltasten + Enter, ESC = zurück/beenden)" "$MENU_H" "$MENU_W" "$MENU_LH" \
       svc-add  "Dienst anlegen" \
       svc-edit "Dienst ändern" \
       remove   "Dienst/Domain entfernen" \
       certs    "Cert-Targets verwalten" \
       deploy   "Zertifikate deployen" \
       overview "Übersicht anzeigen" \
-      quit     "Beenden") || break
+      quit     "Beenden") \
+      || { wt --yesno "dns-mgr-Menü beenden?" 8 40 && break; sel="svc-edit"; continue; }
+    [[ "$sel" == quit ]] && break
+    # Jeder Menüpunkt läuft in einer Subshell: ein unerwarteter Fehler (set -e)
+    # beendet so nur diesen Punkt, nicht das ganze Menü
+    # (set +e außen, damit "( … )" nicht in einer ||-Liste steht — dort wäre
+    # set -e auch innerhalb der Subshell wirkungslos)
+    local rc=0 handler=""
     case "$sel" in
-      svc-add)  menu_service_add ;;
-      svc-edit) menu_service_edit ;;
-      remove)   menu_remove ;;
-      certs)    menu_certs ;;
-      deploy)   menu_deploy ;;
-      overview) menu_overview ;;
-      quit)     break ;;
+      svc-add)  handler=menu_service_add ;;
+      svc-edit) handler=menu_service_edit ;;
+      remove)   handler=menu_remove ;;
+      certs)    handler=menu_certs ;;
+      deploy)   handler=menu_deploy ;;
+      overview) handler=menu_overview ;;
     esac
+    if [[ -n "$handler" ]]; then
+      set +e
+      ( set -e; "$handler" )
+      rc=$?
+      set -e
+    fi
+    [[ $rc -ne 0 ]] && wt_msg "Der Menüpunkt wurde wegen eines Fehlers abgebrochen (Exit-Code ${rc})."
+    cert_targets_load   # Targets können sich im Menüpunkt geändert haben
   done
   clear || true
 }

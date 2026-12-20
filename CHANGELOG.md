@@ -5,6 +5,16 @@ Alle wichtigen Änderungen an dns-mgr werden in dieser Datei dokumentiert.
 Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 das Projekt folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.1] - 2026-12-21
+
+### Behoben
+- **Menü: Umlaute und Pfeile fehlten oder erschienen als Bytesalat**, wenn die SSH-Sitzung ohne UTF-8-Locale läuft (`LANG=C`/POSIX, live auf „traefik“). Die Punkte „Änderungen übernehmen“ und „Abbrechen“ waren dadurch leer. Das Menü schaltet jetzt bei Bedarf auf `C.UTF-8` um.
+- Menü: zu lange Hinweistexte wurden abgeschnitten — gekürzt.
+- Menü: ESC im Hauptmenü beendete sofort das ganze Menü — wer wie in den Untermenüs mit ESC „zurück“ wollte, fiel heraus. Jetzt kommt erst eine Rückfrage.
+- Menü: Ein unerwarteter Fehler in einem Menüpunkt beendete wegen `set -e` das ganze Menü. Jeder Menüpunkt läuft jetzt in einer Subshell; bei einem Fehler gibt es eine Meldung und es geht zurück ins Hauptmenü.
+- Menü: Beim Entfernen kam die Rückfrage von `remove` als Textzeile im Terminal, man schien aus dem Menü zu fallen. Das Menü fragt jetzt selbst im Dialog und nennt dabei, was genau gelöscht wird (nur Traefik-Config / Records in der übergeordneten Zone / komplette Zone — bei letzterem ist „Nein“ vorausgewählt). `remove` läuft danach mit `--force`.
+- `remove`: Die Rückfrage bei einer Domain ohne DNS-Zone lautete „(keine DNS-Zone gefunden) und Traefik-Config löschen?“ — jetzt „Keine DNS-Zone für <domain> gefunden. Nur die Traefik-Config löschen?“.
+
 ## [0.10.0] - 2026-12-21
 
 ### Hinzugefügt
