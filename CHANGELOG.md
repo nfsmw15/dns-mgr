@@ -5,6 +5,14 @@ Alle wichtigen Änderungen an dns-mgr werden in dieser Datei dokumentiert.
 Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 das Projekt folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-20
+
+### Hinzugefügt
+- **Cert-Targets per Befehl verwalten:** `dns-mgr cert-target add|edit|remove|list|ssh-setup`. Bisher ging das nur durch Anpassen von `CERT_TARGETS` in `dns-mgr.conf`. Die per Befehl angelegten Targets landen in einer eigenen Datei (`cert-targets.conf` neben der Config, Pfad über `CERT_TARGETS_FILE` änderbar). `dns-mgr.conf` wird nie umgeschrieben. Targets aus `CERT_TARGETS` gelten weiter, haben bei gleichem Namen Vorrang und werden per `cert-target` nicht geändert.
+- `add` und `edit` mit neuem Host richten den SSH-Key-Login auf `root@<host>` ein: Verbindung testen, bei Bedarf Key erzeugen, per `ssh-copy-id` übertragen. Geht das nicht (z.B. root-Login per Passwort gesperrt), wird der Public Key zum manuellen Eintragen ausgegeben. Anschließend läuft ein Test-Deploy. Beides abschaltbar mit `--no-ssh-setup` / `--no-deploy`.
+- Eingaben werden geprüft: absolute Pfade, oktale Rechte, kein `:` in Feldern (sprengt sonst das Speicherformat), Warnung wenn die Domain noch nicht in `acme.json` steht.
+- `cert-list` zeigt die Quelle jedes Targets (`dns-mgr.conf` oder `cert-target`).
+
 ## [0.8.4] - 2026-12-20
 
 ### Behoben

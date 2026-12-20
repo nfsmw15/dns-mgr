@@ -58,6 +58,8 @@ NS_RECORDS=(
 # ── Zertifikat-Deployment-Targets ────────────────────────────────────────────
 # Format: [name]="host:cert-pfad:key-pfad:reload-cmd:main-domain"
 #
+# Alternativ ohne Config-Anpassung: dns-mgr cert-target add <name> ... (siehe help)
+#
 #   name        Frei wählbarer Name (für --target <n> bei deploy-certs)
 #   host        SSH-Ziel IP. Leer lassen für lokales Deployment (kein SSH).
 #   cert-pfad   Vollständiger Pfad zur cert.pem auf dem Zielhost

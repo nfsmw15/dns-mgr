@@ -219,8 +219,16 @@ dns-mgr list-split-dns
 ### Zertifikate
 
 ```bash
-# Alle Zertifikate anzeigen:
+# Alle Zertifikate und Targets anzeigen:
 dns-mgr cert-list
+
+# Target per Befehl anlegen (richtet SSH-Key-Login ein + Test-Deploy):
+dns-mgr cert-target add mumble --domain=mumble.example.com --host=192.168.1.123 \
+  --cert=/etc/mumble/certs/fullchain.pem --key=/etc/mumble/certs/privkey.pem \
+  --reload="systemctl restart mumble-server" --group=mumble-server --cert-mode=0640 --key-mode=0640
+dns-mgr cert-target edit mumble                    # nur Anzeige
+dns-mgr cert-target edit mumble --host=192.168.1.124
+dns-mgr cert-target remove mumble
 
 # Zertifikate an alle Targets deployen:
 dns-mgr deploy-certs
@@ -442,7 +450,14 @@ Nach `systemctl reload nginx` sehen PHP und die nginx Access Logs die echte Clie
 
 ---
 
-## Zertifikat-Deployment (CERT_TARGETS)
+## Zertifikat-Deployment (Cert-Targets)
+
+Targets lassen sich auf zwei Wegen anlegen:
+
+- **Per Befehl** mit `dns-mgr cert-target add|edit|remove|list|ssh-setup`. Gespeichert wird in `cert-targets.conf` neben der Config (`/etc/dns-mgr/cert-targets.conf`, anderer Pfad über `CERT_TARGETS_FILE`). Bei `add` und bei einem neuen Host in `edit` prüft dns-mgr, ob der Key-Login auf `root@<host>` klappt. Wenn nicht, erzeugt es bei Bedarf einen SSH-Key und überträgt ihn per `ssh-copy-id` (fragt einmal das root-Passwort ab). Ist root-Login per Passwort auf dem Ziel gesperrt, gibt es den Public Key zum manuellen Eintragen aus. Danach folgt ein Test-Deploy. Abschalten mit `--no-ssh-setup` bzw. `--no-deploy`.
+- **In der Config** über `CERT_TARGETS` in `dns-mgr.conf` (Format unten). Diese Targets werden mit angezeigt und deployt, aber nicht per `cert-target` geändert. Bei gleichem Namen gilt der Eintrag aus `dns-mgr.conf`.
+
+Kein Feld darf `:` enthalten (Trennzeichen), auch der Reload-Befehl nicht.
 
 Für das Target `mailcow` wird bei jedem erfolgreichen Deployment automatisch ein `TLSA`-Record (DANE, `_25._tcp.mail.<domain>`) für alle bekannten Mail-Domains aus dem aktuellen SMTP-Zertifikat aktualisiert — kein separater Befehl nötig, läuft im `deploy-certs`/`watch-certs`-Automatismus mit. Der Target-Name muss dafür exakt `mailcow` heißen.
 

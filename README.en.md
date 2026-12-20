@@ -221,8 +221,16 @@ dns-mgr list-split-dns
 ### Certificates
 
 ```bash
-# List all certificates:
+# List all certificates and targets:
 dns-mgr cert-list
+
+# Add a target by command (sets up SSH key login + test deploy):
+dns-mgr cert-target add mumble --domain=mumble.example.com --host=192.168.1.123 \
+  --cert=/etc/mumble/certs/fullchain.pem --key=/etc/mumble/certs/privkey.pem \
+  --reload="systemctl restart mumble-server" --group=mumble-server --cert-mode=0640 --key-mode=0640
+dns-mgr cert-target edit mumble                    # show only
+dns-mgr cert-target edit mumble --host=192.168.1.124
+dns-mgr cert-target remove mumble
 
 # Deploy certificates to all targets:
 dns-mgr deploy-certs
@@ -446,7 +454,14 @@ After `systemctl reload nginx`, PHP and the nginx access logs see the real clien
 
 ---
 
-## Certificate deployment (CERT_TARGETS)
+## Certificate deployment (cert targets)
+
+There are two ways to define targets:
+
+- **By command** with `dns-mgr cert-target add|edit|remove|list|ssh-setup`. They are stored in `cert-targets.conf` next to the config (`/etc/dns-mgr/cert-targets.conf`, override with `CERT_TARGETS_FILE`). On `add`, and on `edit` with a new host, dns-mgr checks whether key login to `root@<host>` works. If not, it creates an SSH key if needed and copies it with `ssh-copy-id` (asks once for the root password). If root password login is disabled on the target, it prints the public key for manual installation. Then it runs a test deploy. Disable with `--no-ssh-setup` or `--no-deploy`.
+- **In the config** via `CERT_TARGETS` in `dns-mgr.conf` (format below). These targets are listed and deployed, but not changed by `cert-target`. If a name exists in both, the `dns-mgr.conf` entry wins.
+
+No field may contain `:` (separator), not even the reload command.
 
 For the target `mailcow`, every successful deployment automatically updates a `TLSA` record (DANE, `_25._tcp.mail.<domain>`) for all known mail domains from the current SMTP certificate — no separate command needed, it runs as part of `deploy-certs`/`watch-certs`. The target must be named exactly `mailcow` for this.
 

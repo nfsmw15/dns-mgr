@@ -19,7 +19,7 @@
 # Ort:    /usr/local/bin/dns-mgr  (LXC 120 / Traefik)
 # Rechte: chmod 750, chown root:root
 #
-# Version: 0.8.4
+# Version: 0.9.0
 # Abhängigkeiten: curl, jq, openssl, inotifywait (inotify-tools), ssh, scp
 # =============================================================================
 set -euo pipefail
@@ -95,6 +95,22 @@ else
   echo "  Oder setze: DNS_MGR_CONF=/pfad/zur/config dns-mgr <cmd>" >&2
   exit 1
 fi
+
+# Per "cert-target add/edit" verwaltete Cert-Targets: eigene Datei neben der
+# Config, wird von dns-mgr selbst geschrieben. Targets aus CERT_TARGETS in
+# dns-mgr.conf haben bei Namensgleichheit Vorrang.
+CERT_TARGETS_FILE="${CERT_TARGETS_FILE:-$(dirname "$DNS_MGR_CONF")/cert-targets.conf}"
+declare -A MANAGED_CERT_TARGETS=()
+declare -A CONF_CERT_TARGET_NAMES=()
+for _t in "${!CERT_TARGETS[@]}"; do CONF_CERT_TARGET_NAMES[$_t]=1; done
+if [[ -f "$CERT_TARGETS_FILE" ]]; then
+  # shellcheck source=/dev/null
+  source "$CERT_TARGETS_FILE"
+  for _t in "${!MANAGED_CERT_TARGETS[@]}"; do
+    [[ -z "${CONF_CERT_TARGET_NAMES[$_t]:-}" ]] && CERT_TARGETS[$_t]="${MANAGED_CERT_TARGETS[$_t]}"
+  done
+fi
+unset _t
 
 # Abgeleitete Variablen (nach Config-Load, damit IPs gesetzt sind)
 MAILCOW_API="https://${MAILCOW_IP:-}/api/v1"
@@ -1714,12 +1730,18 @@ cmd_watch_certs() {
 
 cmd_cert_list() {
   echo ""
-  echo "Konfigurierte Cert-Targets (in CERT_TARGETS):"
-  printf "  %-15s  %-35s  %s\n" "NAME" "MAIN-DOMAIN" "HOST"
-  printf "  %-15s  %-35s  %s\n" "----" "-----------" "----"
-  for name in "${!CERT_TARGETS[@]}"; do
-    IFS=':' read -r host _ _ _ domain <<< "${CERT_TARGETS[$name]}"
-    printf "  %-15s  %-35s  %s\n" "$name" "$domain" "${host:-lokal}"
+  echo "Konfigurierte Cert-Targets:"
+  printf "  %-15s  %-35s  %-16s  %s\n" "NAME" "MAIN-DOMAIN" "HOST" "QUELLE"
+  printf "  %-15s  %-35s  %-16s  %s\n" "----" "-----------" "----" "------"
+  local name host domain src
+  for name in $(printf '%s\n' "${!CERT_TARGETS[@]}" | sort); do
+    IFS=':' read -r host _ _ _ domain _ <<< "${CERT_TARGETS[$name]}"
+    src="cert-target"; [[ -n "${CONF_CERT_TARGET_NAMES[$name]:-}" ]] && src="dns-mgr.conf"
+    printf "  %-15s  %-35s  %-16s  %s\n" "$name" "$domain" "${host:-lokal}" "$src"
+  done
+  for name in "${!MANAGED_CERT_TARGETS[@]}"; do
+    [[ -n "${CONF_CERT_TARGET_NAMES[$name]:-}" ]] && \
+      warn "Target '${name}' steht in dns-mgr.conf und in ${CERT_TARGETS_FILE} — der Eintrag aus dns-mgr.conf gilt"
   done
 
   echo ""
@@ -1741,6 +1763,235 @@ cmd_cert_list() {
         "$ACME_JSON" 2>/dev/null
     fi
   fi
+}
+
+### ═══════════════════════════════════════════════════════════════════════════
+### KOMMANDO: cert-target  (add | edit | remove | list | ssh-setup)
+### Verwaltet Cert-Targets per Befehl statt per Config-Anpassung. Gespeichert
+### wird in CERT_TARGETS_FILE (Standard: cert-targets.conf neben der Config).
+### Targets aus CERT_TARGETS in dns-mgr.conf werden angezeigt und deployt,
+### aber hier nicht geändert — dafür weiter die Config bearbeiten.
+### ═══════════════════════════════════════════════════════════════════════════
+
+cert_targets_save() {
+  local dir; dir=$(dirname "$CERT_TARGETS_FILE")
+  mkdir -p "$dir"
+  local tmp; tmp=$(mktemp "${CERT_TARGETS_FILE}.XXXXXX")
+  {
+    echo "# Von dns-mgr verwaltet (cert-target add/edit/remove) — nicht von Hand bearbeiten."
+    echo "# Format wie CERT_TARGETS: host:cert:key:reload:main-domain[:owner:group:cert-mode:key-mode]"
+    local n
+    for n in $(printf '%s\n' "${!MANAGED_CERT_TARGETS[@]}" | sort); do
+      printf 'MANAGED_CERT_TARGETS[%s]=%q\n' "$n" "${MANAGED_CERT_TARGETS[$n]}"
+    done
+  } > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$CERT_TARGETS_FILE"
+}
+
+# Prüft und baut den Konfig-String. Erwartet die Felder als lokale Variablen
+# des Aufrufers: t_host t_cert t_key t_reload t_domain t_owner t_group
+# t_cert_mode t_key_mode
+cert_target_build() {
+  [[ -z "$t_domain" ]] && die "cert-target: --domain fehlt (main-domain wie in acme.json)"
+  [[ -z "$t_cert"   ]] && die "cert-target: --cert fehlt (Pfad zur Zertifikatsdatei auf dem Ziel)"
+  [[ -z "$t_key"    ]] && die "cert-target: --key fehlt (Pfad zur Key-Datei auf dem Ziel)"
+  [[ "$t_cert" != /* || "$t_key" != /* ]] && die "cert-target: --cert und --key brauchen absolute Pfade"
+  local f
+  for f in "$t_host" "$t_cert" "$t_key" "$t_reload" "$t_domain" "$t_owner" "$t_group"; do
+    [[ "$f" == *:* ]] && die "cert-target: ':' ist in keinem Feld erlaubt (Trennzeichen im Speicherformat): '${f}'"
+  done
+  [[ -n "$t_cert_mode" && ! "$t_cert_mode" =~ ^[0-7]{3,4}$ ]] && die "cert-target: --cert-mode muss oktal sein, z.B. 0644"
+  [[ -n "$t_key_mode"  && ! "$t_key_mode"  =~ ^[0-7]{3,4}$ ]] && die "cert-target: --key-mode muss oktal sein, z.B. 0600"
+  local cfg="${t_host}:${t_cert}:${t_key}:${t_reload}:${t_domain}"
+  if [[ -n "${t_owner}${t_group}${t_cert_mode}${t_key_mode}" ]]; then
+    cfg+=":${t_owner}:${t_group}:${t_cert_mode}:${t_key_mode}"
+  fi
+  printf '%s' "$cfg"
+}
+
+cert_target_show() {
+  local name="$1" cfg="$2"
+  local host cert key reload domain owner group cmode kmode
+  IFS=':' read -r host cert key reload domain owner group cmode kmode <<< "$cfg"
+  printf "  %-11s %s\n" "Name:"      "$name"
+  printf "  %-11s %s\n" "Domain:"    "$domain"
+  printf "  %-11s %s\n" "Host:"      "${host:-lokal (kein SSH)}"
+  printf "  %-11s %s\n" "Cert:"      "$cert"
+  printf "  %-11s %s\n" "Key:"       "$key"
+  printf "  %-11s %s\n" "Reload:"    "${reload:-<keiner>}"
+  printf "  %-11s %s\n" "Besitzer:"  "${owner:-root}:${group:-root}"
+  printf "  %-11s %s\n" "Rechte:"    "cert ${cmode:-0644}, key ${kmode:-0600}"
+}
+
+cert_target_acme_check() {
+  [[ -f "$ACME_JSON" ]] || return 0
+  if ! jq -e --arg r "$ACME_RESOLVER" --arg d "$1" \
+      '.[$r].Certificates // [] | any(.domain.main == $d)' "$ACME_JSON" >/dev/null 2>&1; then
+    warn "Für '${1}' gibt es (noch) kein Zertifikat in acme.json — Deploy klappt erst, wenn Traefik eins ausgestellt hat"
+  fi
+}
+
+# Richtet Key-Login root@<host> ein, wie deploy-certs ihn braucht
+# (ssh/scp mit -F /dev/null, also Standard-Key aus ~/.ssh).
+cert_target_ssh_setup() {
+  local host="$1"
+  local ssh_test=(ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 "root@${host}" true)
+
+  if "${ssh_test[@]}" 2>/dev/null; then
+    info "SSH-Key-Login auf root@${host} funktioniert bereits"
+    return 0
+  fi
+
+  local key="" k
+  for k in ~/.ssh/id_ed25519 ~/.ssh/id_ecdsa ~/.ssh/id_rsa; do
+    [[ -f "${k}.pub" ]] && { key="$k"; break; }
+  done
+  if [[ -z "$key" ]]; then
+    key=~/.ssh/id_ed25519
+    mkdir -p -m 700 ~/.ssh
+    log "Kein SSH-Key gefunden — erzeuge ${key}"
+    ssh-keygen -q -t ed25519 -N "" -C "dns-mgr@$(hostname)" -f "$key"
+  fi
+
+  if ! command -v ssh-copy-id &>/dev/null || [[ ! -t 0 ]]; then
+    warn "Key kann nicht automatisch übertragen werden (ssh-copy-id fehlt oder kein Terminal)."
+    warn "Auf ${host} manuell in /root/.ssh/authorized_keys eintragen:"
+    cat "${key}.pub" >&2
+    return 1
+  fi
+
+  log "Übertrage ${key}.pub nach root@${host} — dafür wird einmalig das root-Passwort von ${host} abgefragt"
+  if ssh-copy-id -i "${key}.pub" -o ConnectTimeout=10 "root@${host}" \
+      && "${ssh_test[@]}" 2>/dev/null; then
+    info "SSH-Key-Login auf root@${host} eingerichtet"
+    return 0
+  fi
+
+  warn "SSH-Key konnte nicht eingerichtet werden. Häufige Ursache: root-Login per Passwort"
+  warn "ist auf ${host} gesperrt (PermitRootLogin prohibit-password). Dann den Key dort"
+  warn "manuell in /root/.ssh/authorized_keys eintragen und 'dns-mgr cert-target ssh-setup <name>' wiederholen:"
+  cat "${key}.pub" >&2
+  return 1
+}
+
+cert_target_parse_opts() {
+  # Setzt die t_*-Variablen des Aufrufers aus den Optionen
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --host=*)      t_host="${arg#--host=}" ;;
+      --local)       t_host="" ;;
+      --cert=*)      t_cert="${arg#--cert=}" ;;
+      --key=*)       t_key="${arg#--key=}" ;;
+      --reload=*)    t_reload="${arg#--reload=}" ;;
+      --no-reload)   t_reload="" ;;
+      --domain=*)    t_domain="${arg#--domain=}" ;;
+      --owner=*)     t_owner="${arg#--owner=}" ;;
+      --group=*)     t_group="${arg#--group=}" ;;
+      --cert-mode=*) t_cert_mode="${arg#--cert-mode=}" ;;
+      --key-mode=*)  t_key_mode="${arg#--key-mode=}" ;;
+      --no-ssh-setup) t_no_ssh=1 ;;
+      --no-deploy)   t_no_deploy=1 ;;
+      *) die "cert-target: unbekannte Option '${arg}'" ;;
+    esac
+  done
+}
+
+cert_target_finish() {
+  # SSH einrichten + Test-Deploy nach add/edit
+  local name="$1" ssh_needed="$2"
+  local ssh_ok=1
+  if [[ -n "$t_host" && $ssh_needed -eq 1 && $t_no_ssh -eq 0 ]]; then
+    cert_target_ssh_setup "$t_host" || ssh_ok=0
+  fi
+  if [[ $t_no_deploy -eq 1 ]]; then
+    log "Test-Deploy übersprungen (--no-deploy) — später: dns-mgr deploy-certs --target ${name}"
+  elif [[ $ssh_ok -eq 0 ]]; then
+    log "Test-Deploy übersprungen, weil SSH nicht eingerichtet ist — danach: dns-mgr deploy-certs --target ${name}"
+  else
+    log "Test-Deploy ..."
+    if cert_deploy_target "$name" 0; then
+      log "Test-Deploy für ${name} erfolgreich"
+    else
+      warn "Test-Deploy für ${name} fehlgeschlagen — Target ist trotzdem gespeichert"
+    fi
+  fi
+}
+
+cmd_cert_target() {
+  local sub="${1:-}"; shift || true
+  local name="${1:-}"
+  local t_host="" t_cert="" t_key="" t_reload="" t_domain=""
+  local t_owner="" t_group="" t_cert_mode="" t_key_mode=""
+  local t_no_ssh=0 t_no_deploy=0
+
+  case "$sub" in
+    list|"")
+      cmd_cert_list ;;
+
+    add)
+      [[ -z "$name" || "$name" == -* ]] && die "cert-target add: Name fehlt — dns-mgr cert-target add <name> --domain=... --cert=... --key=... [--host=...]"
+      shift
+      [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || die "cert-target: Name darf nur Buchstaben, Ziffern, - und _ enthalten"
+      [[ -n "${CERT_TARGETS[$name]:-}" ]] && die "cert-target: '${name}' existiert bereits — ändern mit: dns-mgr cert-target edit ${name}"
+      cert_target_parse_opts "$@"
+      local cfg; cfg=$(cert_target_build)
+      cert_target_acme_check "$t_domain"
+      MANAGED_CERT_TARGETS[$name]="$cfg"; CERT_TARGETS[$name]="$cfg"
+      cert_targets_save
+      log "Cert-Target ${name} angelegt (${CERT_TARGETS_FILE}):"
+      cert_target_show "$name" "$cfg"
+      cert_target_finish "$name" 1 ;;
+
+    edit)
+      [[ -z "$name" ]] && die "cert-target edit: Name fehlt"
+      shift
+      [[ -n "${CONF_CERT_TARGET_NAMES[$name]:-}" ]] && \
+        die "cert-target: '${name}' steht in ${DNS_MGR_CONF} (CERT_TARGETS) — dort ändern, oder dort löschen und per 'cert-target add' neu anlegen"
+      [[ -z "${MANAGED_CERT_TARGETS[$name]:-}" ]] && die "cert-target: '${name}' nicht gefunden"
+      local old="${MANAGED_CERT_TARGETS[$name]}"
+      IFS=':' read -r t_host t_cert t_key t_reload t_domain t_owner t_group t_cert_mode t_key_mode <<< "$old"
+      local old_host="$t_host"
+      echo ""; echo "Aktuell:"; cert_target_show "$name" "$old"
+      if [[ $# -eq 0 ]]; then
+        echo ""
+        log "Nur Anzeige. Optionen: --host= --local --cert= --key= --reload= --no-reload --domain= --owner= --group= --cert-mode= --key-mode= --no-ssh-setup --no-deploy"
+        return 0
+      fi
+      cert_target_parse_opts "$@"
+      local cfg; cfg=$(cert_target_build)
+      [[ "$cfg" == "$old" ]] && { log "Keine Änderung"; return 0; }
+      cert_target_acme_check "$t_domain"
+      MANAGED_CERT_TARGETS[$name]="$cfg"; CERT_TARGETS[$name]="$cfg"
+      cert_targets_save
+      echo ""; echo "Neu:"; cert_target_show "$name" "$cfg"
+      local ssh_needed=0; [[ "$t_host" != "$old_host" ]] && ssh_needed=1
+      cert_target_finish "$name" "$ssh_needed" ;;
+
+    remove)
+      [[ -z "$name" ]] && die "cert-target remove: Name fehlt"
+      [[ -n "${CONF_CERT_TARGET_NAMES[$name]:-}" ]] && \
+        die "cert-target: '${name}' steht in ${DNS_MGR_CONF} (CERT_TARGETS) — bitte dort entfernen"
+      [[ -z "${MANAGED_CERT_TARGETS[$name]:-}" ]] && die "cert-target: '${name}' nicht gefunden"
+      cert_target_show "$name" "${MANAGED_CERT_TARGETS[$name]}"
+      if [[ "${2:-}" != "--force" ]]; then
+        read -r -p "Target ${name} löschen? Dateien auf dem Ziel bleiben unberührt. [j/N] " confirm
+        [[ "$confirm" != "j" && "$confirm" != "J" ]] && { log "Abgebrochen"; return 0; }
+      fi
+      unset "MANAGED_CERT_TARGETS[$name]"
+      cert_targets_save
+      log "Cert-Target ${name} gelöscht" ;;
+
+    ssh-setup)
+      [[ -z "$name" ]] && die "cert-target ssh-setup: Name fehlt"
+      [[ -z "${CERT_TARGETS[$name]:-}" ]] && die "cert-target: '${name}' nicht gefunden"
+      local host; IFS=':' read -r host _ <<< "${CERT_TARGETS[$name]}"
+      [[ -z "$host" ]] && die "cert-target: '${name}' ist lokal — kein SSH nötig"
+      cert_target_ssh_setup "$host" ;;
+
+    *) die "cert-target: unbekannter Unterbefehl '${sub}' (add | edit | remove | list | ssh-setup)" ;;
+  esac
 }
 
 ### ═══════════════════════════════════════════════════════════════════════════
@@ -2363,6 +2614,7 @@ case "${1:-help}" in
   deploy-certs)    shift; cmd_deploy_certs "$@" ;;
   watch-certs)     shift; cmd_watch_certs "$@" ;;
   cert-list)       cmd_cert_list ;;
+  cert-target)     shift; cmd_cert_target "$@" ;;
   list)            cmd_list ;;
   enable-hsts)     cmd_enable_hsts ;;
   disable-hsts)    cmd_disable_hsts ;;
@@ -2456,7 +2708,22 @@ DOMAIN-VERWALTUNG
 ZERTIFIKATE
   deploy-certs [--target <n>] [--force]
       Zertifikate aus acme.json deployen
-      Targets konfiguriert in CERT_TARGETS (oben im Script)
+      Targets per 'cert-target' oder in CERT_TARGETS (dns-mgr.conf)
+
+  cert-target add <name> --domain=<d> --cert=<pfad> --key=<pfad> [optionen]
+      Cert-Target anlegen, ohne die Config anzupassen. Richtet danach den
+      SSH-Key-Login auf dem Ziel ein und macht einen Test-Deploy.
+      --host=<ip>               SSH-Ziel (root@ip); ohne = lokal
+      --reload=<befehl>         Nach Update auf dem Ziel ausführen
+      --owner= --group=         Besitzer der Dateien (Standard root:root)
+      --cert-mode= --key-mode=  Rechte (Standard 0644 / 0600)
+      --no-ssh-setup            SSH-Key nicht einrichten
+      --no-deploy               Keinen Test-Deploy
+  cert-target edit <name> [optionen]
+      Ohne Optionen nur Anzeige. Zusätzlich: --local, --no-reload
+  cert-target remove <name> [--force]
+  cert-target ssh-setup <name>  SSH-Key-Login (erneut) einrichten
+  cert-target list              wie cert-list
 
   watch-certs [--settle=<sek>]
       Dauerhaft: acme.json überwachen, bei Änderung deployen
