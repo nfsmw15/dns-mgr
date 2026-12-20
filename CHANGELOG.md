@@ -5,6 +5,15 @@ Alle wichtigen Änderungen an dns-mgr werden in dieser Datei dokumentiert.
 Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 das Projekt folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-21
+
+### Hinzugefügt
+- **Menü (whiptail):** `dns-mgr` ohne Argumente im Terminal bzw. `dns-mgr menu`. Deckt Dienst anlegen/ändern/entfernen, Cert-Targets (anzeigen, anlegen, ändern, löschen, SSH-Zugang), Zertifikate deployen und eine Übersicht ab. Das Menü fragt nur Werte ab und ruft am Ende die normalen Befehle auf; vor dem Ausführen zeigt es den fertigen Befehl zur Bestätigung. „Dienst ändern“ wählt die Domain aus den vorhandenen Traefik-Configs, belegt die aktuellen Werte vor und markiert Änderungen mit `*`. Für Basic-Auth genügen Benutzer und Passwort (Hash per `openssl passwd -apr1`). Beim Anlegen eines Cert-Targets lässt sich die Domain aus `acme.json` auswählen.
+- Ohne Terminal (Cron, Pipes) zeigt `dns-mgr` ohne Argumente wie bisher die Hilfe.
+
+### Geändert
+- Das Auslesen der aktuellen Werte in `edit` ist in eine eigene Funktion `edit_load_current` ausgelagert, damit das Menü sie mitnutzt. Am Verhalten von `edit` ändert sich nichts.
+
 ## [0.9.1] - 2026-12-20
 
 ### Geändert

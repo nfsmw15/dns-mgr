@@ -62,6 +62,7 @@ Hetzner Secondary DNS + eigener NS2
 
 ```bash
 apt install curl jq openssl inotify-tools openssh-client
+apt install whiptail   # optional, für das Menü (auf Debian/Ubuntu meist vorinstalliert)
 ```
 
 ---
@@ -155,6 +156,15 @@ HSTS_PRELOAD=0
 ---
 
 ## Verwendung
+
+### Menü
+
+```bash
+dns-mgr          # ohne Argumente im Terminal
+dns-mgr menu
+```
+
+Für Aufgaben, bei denen man sonst die Optionen nachschlagen muss: Dienst anlegen, ändern und entfernen, Cert-Targets verwalten, Zertifikate deployen, Übersicht. Das Menü fragt die Werte ab, zeigt vor dem Ausführen den fertigen Befehl und ruft dann den normalen Befehl auf. Bei „Dienst ändern“ werden die aktuellen Werte vorbelegt, geänderte Werte sind mit `*` markiert. Für den Passwortschutz reichen Benutzer und Passwort, den Hash erzeugt das Menü selbst. Cron-Jobs und Aufrufe mit Argumenten sind davon nicht betroffen. Ohne Terminal (z.B. in Cron) zeigt `dns-mgr` ohne Argumente weiterhin die Hilfe.
 
 ### Domains verwalten
 

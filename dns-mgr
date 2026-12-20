@@ -19,7 +19,7 @@
 # Ort:    /usr/local/bin/dns-mgr  (LXC 120 / Traefik)
 # Rechte: chmod 750, chown root:root
 #
-# Version: 0.9.1
+# Version: 0.10.0
 # Abhängigkeiten: curl, jq, openssl, inotifywait (inotify-tools), ssh, scp
 # =============================================================================
 set -euo pipefail
@@ -103,14 +103,25 @@ CERT_TARGETS_FILE="${CERT_TARGETS_FILE:-$(dirname "$DNS_MGR_CONF")/cert-targets.
 declare -A MANAGED_CERT_TARGETS=()
 declare -A CONF_CERT_TARGET_NAMES=()
 for _t in "${!CERT_TARGETS[@]}"; do CONF_CERT_TARGET_NAMES[$_t]=1; done
-if [[ -f "$CERT_TARGETS_FILE" ]]; then
-  # shellcheck source=/dev/null
-  source "$CERT_TARGETS_FILE"
-  for _t in "${!MANAGED_CERT_TARGETS[@]}"; do
-    [[ -z "${CONF_CERT_TARGET_NAMES[$_t]:-}" ]] && CERT_TARGETS[$_t]="${MANAGED_CERT_TARGETS[$_t]}"
-  done
-fi
 unset _t
+
+# (Neu) laden — auch vom Menü nach Änderungen aufgerufen
+cert_targets_load() {
+  local t
+  for t in "${!MANAGED_CERT_TARGETS[@]}"; do
+    [[ -z "${CONF_CERT_TARGET_NAMES[$t]:-}" ]] && unset "CERT_TARGETS[$t]"
+  done
+  MANAGED_CERT_TARGETS=()
+  if [[ -f "$CERT_TARGETS_FILE" ]]; then
+    # shellcheck source=/dev/null
+    source "$CERT_TARGETS_FILE"
+    for t in "${!MANAGED_CERT_TARGETS[@]}"; do
+      [[ -z "${CONF_CERT_TARGET_NAMES[$t]:-}" ]] && CERT_TARGETS[$t]="${MANAGED_CERT_TARGETS[$t]}"
+    done
+  fi
+  return 0
+}
+cert_targets_load
 
 # Abgeleitete Variablen (nach Config-Load, damit IPs gesetzt sind)
 MAILCOW_API="https://${MAILCOW_IP:-}/api/v1"
@@ -1241,13 +1252,13 @@ extras_display() {
   printf '%s' "$out"
 }
 
-cmd_edit_service() {
-  local domain="${1:-}"
-  [[ -z "$domain" ]] && die "edit: Domain fehlt"
-  shift
-
+# Liest die aktuellen Werte eines add-service-Eintrags in die Variablen des
+# Aufrufers (cur_* und yml_file, dort als local deklarieren). Genutzt von
+# edit und vom Menü.
+edit_load_current() {
+  local domain="$1"
   local svc_name; svc_name=$(safe_name "$domain")
-  local yml_file="${TRAEFIK_CONF_DIR}/${svc_name}.yml"
+  yml_file="${TRAEFIK_CONF_DIR}/${svc_name}.yml"
   local tcp_file="${TRAEFIK_CONF_DIR}/${svc_name}-tcp.yml"
 
   [[ -f "$tcp_file" ]] && \
@@ -1257,22 +1268,31 @@ cmd_edit_service() {
 
   # Aktuelle Werte aus der bestehenden Traefik-Config extrahieren (Format
   # kommt exakt aus write_traefik_http — siehe dort für die YAML-Struktur)
-  local cur_url; cur_url=$(grep -oP '(?<=url: ")[^"]+' "$yml_file" | head -1)
+  cur_url=$(grep -oP '(?<=url: ")[^"]+' "$yml_file" | head -1)
   [[ -z "$cur_url" ]] && die "edit: Backend-URL konnte nicht aus ${yml_file} gelesen werden"
-  local cur_insecure=0; [[ "$cur_url" == https://* ]] && cur_insecure=1
-  local cur_ip="${cur_url#*://}"; cur_ip="${cur_ip%%:*}"
-  local cur_port="${cur_url##*:}"
-  local cur_prefix cur_strip cur_basic_auth cur_redirect
+  cur_insecure=0; [[  "$cur_url" == https://* ]] && cur_insecure=1
+  cur_ip="${cur_url#*://}"; cur_ip="${cur_ip%%:*}"
+  cur_port="${cur_url##*:}"
   cur_prefix=$(grep -oP '(?<=^        prefix: ).*' "$yml_file" | head -1 || true)
   cur_strip=$(grep -oP '(?<=^          - )(?!url: )[^"].*' "$yml_file" | head -1 || true)
   cur_basic_auth=$(grep -oP '(?<=^          - ")[^"]+' "$yml_file" | head -1 || true)
   cur_redirect=$(grep -oP '(?<=replacement: ")[^"]+' "$yml_file" | head -1 || true)
-  local cur_extras=()
+  cur_extras=()
   mapfile -t cur_extras < <(traefik_read_extra_paths "$yml_file")
 
-  local cur_a cur_aaaa
   cur_a=$(get_dns_record "$domain" "A")
   cur_aaaa=$(get_dns_record "$domain" "AAAA")
+}
+
+cmd_edit_service() {
+  local domain="${1:-}"
+  [[ -z "$domain" ]] && die "edit: Domain fehlt"
+  shift
+
+  local yml_file cur_url cur_insecure cur_ip cur_port
+  local cur_prefix cur_strip cur_basic_auth cur_redirect cur_a cur_aaaa
+  local cur_extras=()
+  edit_load_current "$domain"
 
   # Neue Werte = aktuelle Werte, außer per Option explizit überschrieben
   local new_ip="$cur_ip" new_port="$cur_port" new_insecure=$cur_insecure
@@ -2603,8 +2623,546 @@ cmd_notify_test() {
 }
 
 ### ═══════════════════════════════════════════════════════════════════════════
+### KOMMANDO: menu  (auch: dns-mgr ohne Argumente im Terminal)
+### Menü mit whiptail für Aufgaben, bei denen man sonst die Optionen
+### nachschlagen muss. Das Menü fragt nur Werte ab und ruft am Ende die
+### normalen dns-mgr-Befehle auf (als eigener Prozess, nach Bestätigung) —
+### es enthält keine eigene DNS/Traefik-Logik.
+### ═══════════════════════════════════════════════════════════════════════════
+
+menu_init() {
+  MENU_SELF=$(readlink -f "${BASH_SOURCE[0]}")
+  local lines cols
+  lines=$(tput lines 2>/dev/null || echo 24)
+  cols=$(tput cols 2>/dev/null || echo 80)
+  MENU_H=$(( lines - 4 )); (( MENU_H > 30 )) && MENU_H=30; (( MENU_H < 16 )) && MENU_H=16
+  MENU_W=$(( cols - 6 ));  (( MENU_W > 100 )) && MENU_W=100; (( MENU_W < 60 )) && MENU_W=60
+  MENU_LH=$(( MENU_H - 8 ))
+  MENU_BACKTITLE="dns-mgr $(grep -m1 -oP '(?<=^# Version: ).*' "$MENU_SELF" || true)"
+  return 0
+}
+
+# whiptail-Aufruf: Ergebnis auf stdout, Abbrechen/ESC = Exit-Code ≠ 0
+wt() {
+  whiptail --backtitle "$MENU_BACKTITLE" --title "${WT_TITLE:-dns-mgr}" "$@" 3>&1 1>&2 2>&3
+}
+wt_input() { wt --inputbox "$1" 11 "$MENU_W" "${2:-}"; }
+wt_msg()   { wt --msgbox "$1" 14 "$MENU_W" || true; }
+wt_yesno() { local text="$1"; shift; wt "$@" --yesno "$text" 14 "$MENU_W"; }
+
+# Argumente für die Anzeige quoten (lesbarer als printf %q)
+menu_quote() {
+  local a out=""
+  for a in "$@"; do
+    if [[ "$a" =~ ^[A-Za-z0-9_./:=@,+%-]+$ ]]; then out+=" $a"
+    else out+=" $(printf '%q' "$a")"; fi
+  done
+  printf '%s' "${out# }"
+}
+
+# dns-mgr-Befehl nach Bestätigung im Terminal ausführen
+menu_run() {
+  local cmdline; cmdline="dns-mgr $(menu_quote "$@")"
+  wt --yesno "Dieser Befehl wird ausgeführt:"$'\n\n'"${cmdline}"$'\n\n'"Ausführen?" 18 "$MENU_W" || return 1
+  clear || true
+  echo "\$ ${cmdline}"; echo
+  local rc=0
+  bash "$MENU_SELF" "$@" || rc=$?
+  echo
+  if [[ $rc -eq 0 ]]; then echo "Fertig."; else echo "Beendet mit Fehler (Exit-Code ${rc})."; fi
+  read -r -p "Enter drücken, um zum Menü zurückzukehren ... " _ || true
+  return 0
+}
+
+# Ausgabe eines dns-mgr-Befehls in einem scrollbaren Fenster anzeigen
+menu_show_output() {
+  local title="$1"; shift
+  local tmp; tmp=$(mktemp)
+  bash "$MENU_SELF" "$@" > "$tmp" 2>&1 || true
+  [[ -s "$tmp" ]] || echo "(keine Ausgabe)" > "$tmp"
+  WT_TITLE="$title" wt --scrolltext --textbox "$tmp" "$MENU_H" "$MENU_W" || true
+  rm -f "$tmp"
+}
+
+menu_mark() { [[ "$1" != "$2" ]] && printf '* ' || printf '  '; }
+
+# Basic-Auth: Benutzer + Passwort abfragen und "user:hash" ausgeben
+menu_basic_auth_input() {
+  local user pw pw2
+  user=$(wt_input "Benutzername für den Passwortschutz:") || return 1
+  [[ -z "$user" ]] && return 1
+  pw=$(wt --passwordbox "Passwort für ${user}:" 10 "$MENU_W") || return 1
+  pw2=$(wt --passwordbox "Passwort wiederholen:" 10 "$MENU_W") || return 1
+  [[ "$pw" != "$pw2" ]] && { wt_msg "Die Passwörter stimmen nicht überein."; return 1; }
+  [[ -z "$pw" ]] && { wt_msg "Leeres Passwort ist nicht erlaubt."; return 1; }
+  printf '%s:%s' "$user" "$(printf '%s\n' "$pw" | openssl passwd -apr1 -stdin)"
+}
+
+# ── Dienste ──────────────────────────────────────────────────────────────────
+
+# HTTP-Dienste aus den Traefik-Configs: "domain<TAB>backend-url"
+menu_service_list() {
+  local f base d url
+  for f in "${TRAEFIK_CONF_DIR}"/*.yml; do
+    [[ -f "$f" ]] || continue
+    base=$(basename "$f")
+    case "$base" in *-tcp.yml|mail-*|mta-sts-*|mailcow-all.yml) continue ;; esac
+    d=$(grep -oP 'Host\(`\K[^`]+' "$f" | head -1 || true)
+    [[ -n "$d" && "$base" == "$(safe_name "$d").yml" ]] || continue
+    url=$(grep -oP '(?<=url: ")[^"]+' "$f" | head -1 || true)
+    printf '%s\t%s\n' "$d" "${url:-?}"
+  done | sort
+}
+
+menu_pick_service() {
+  local items=() d u
+  while IFS=$'\t' read -r d u; do items+=("$d" "$u"); done < <(menu_service_list)
+  if [[ ${#items[@]} -eq 0 ]]; then
+    wt_msg "Keine Dienste in ${TRAEFIK_CONF_DIR} gefunden."; return 1
+  fi
+  wt --menu "$1" "$MENU_H" "$MENU_W" "$MENU_LH" "${items[@]}"
+}
+
+menu_service_edit() {
+  local domain; domain=$(WT_TITLE="Dienst ändern" menu_pick_service "Welchen Dienst möchtest du ändern?") || return 0
+
+  # Erst in einer Subshell prüfen, damit ein Fehler nicht das Menü beendet
+  local err
+  if ! err=$( (set -e; edit_load_current "$domain") 2>&1 >/dev/null ); then
+    wt_msg "${err:-Konfiguration von ${domain} konnte nicht gelesen werden.}"; return 0
+  fi
+  local yml_file cur_url cur_insecure cur_ip cur_port
+  local cur_prefix cur_strip cur_basic_auth cur_redirect cur_a cur_aaaa
+  local cur_extras=()
+  edit_load_current "$domain"
+
+  local n_ip="$cur_ip" n_port="$cur_port" n_ipv4="$cur_a" n_ipv6="$cur_aaaa"
+  local n_insecure="$cur_insecure" n_prefix="$cur_prefix" n_strip="$cur_strip"
+  local n_auth="$cur_basic_auth" n_redirect="$cur_redirect"
+  local n_extras=("${cur_extras[@]}") extra_flags=()
+  local sel="ip" v
+
+  while true; do
+    local tls_disp="HTTP";           [[ "$n_insecure" == 1 ]] && tls_disp="HTTPS (Zertifikat nicht geprüft)"
+    local cur_tls_disp="HTTP";       [[ "$cur_insecure" == 1 ]] && cur_tls_disp="HTTPS (Zertifikat nicht geprüft)"
+    local auth_disp="<keiner>";      [[ -n "$n_auth" ]] && auth_disp="gesetzt"
+    local extras_disp; extras_disp=$(extras_display "${n_extras[@]}")
+    local items=(
+      ip       "$(menu_mark "$n_ip" "$cur_ip")Backend-IP:       ${n_ip}"
+      port     "$(menu_mark "$n_port" "$cur_port")Backend-Port:     ${n_port}"
+      tls      "$(menu_mark "$n_insecure" "$cur_insecure")Backend-Protokoll: ${tls_disp}"
+    )
+    if [[ -n "$cur_a" ]]; then
+      items+=(ipv4 "$(menu_mark "$n_ipv4" "$cur_a")IPv4 (A-Record): ${n_ipv4}")
+      items+=(ipv6 "$(menu_mark "$n_ipv6" "$cur_aaaa")IPv6 (AAAA):     ${n_ipv6:-<keiner>}")
+    fi
+    items+=(
+      prefix   "$(menu_mark "$n_prefix" "$cur_prefix")Prefix:           ${n_prefix:-<keiner>}"
+      strip    "$(menu_mark "$n_strip" "$cur_strip")Strip-Prefix:     ${n_strip:-<keiner>}"
+      auth     "$(menu_mark "$n_auth" "$cur_basic_auth")Passwortschutz:   ${auth_disp}"
+      redirect "$(menu_mark "$n_redirect" "$cur_redirect")Weiterleitung:    ${n_redirect:-<keine>}"
+      extra    "$( [[ ${#extra_flags[@]} -gt 0 ]] && printf '* ' || printf '  ')Extra-Pfade:      ${extras_disp}"
+      apply    "→ Änderungen übernehmen"
+      back     "← Abbrechen"
+    )
+    sel=$(WT_TITLE="Dienst ändern: ${domain}" wt --default-item "$sel" --menu \
+      "Wert auswählen und ändern. Geänderte Werte sind mit * markiert. Zum Schluss 'Änderungen übernehmen'." \
+      "$MENU_H" "$MENU_W" "$MENU_LH" "${items[@]}") || return 0
+
+    case "$sel" in
+      ip)    v=$(wt_input "Interne IP des Backends:" "$n_ip") && [[ -n "$v" ]] && n_ip="$v" ;;
+      port)
+        v=$(wt_input "Port des Backends:" "$n_port") || continue
+        if [[ "$v" =~ ^[0-9]+$ ]]; then n_port="$v"; else wt_msg "Ungültiger Port: ${v}"; fi ;;
+      tls)
+        v=$(wt --default-item "$n_insecure" --menu "Wie spricht Traefik mit dem Backend? (aktuell: ${cur_tls_disp})" 12 "$MENU_W" 2 \
+          0 "HTTP (Standard)" \
+          1 "HTTPS mit eigenem Zertifikat (z.B. Proxmox, pfSense)") && n_insecure="$v" ;;
+      ipv4)  v=$(wt_input "Öffentliche IPv4 für den A-Record (Standard: ${PUBLIC_IPV4}):" "$n_ipv4") && [[ -n "$v" ]] && n_ipv4="$v" ;;
+      ipv6)  v=$(wt_input "IPv6 für den AAAA-Record (volle Adresse, ::CTID oder CTID). Leer = AAAA entfernen:" "$n_ipv6") && n_ipv6="$v" ;;
+      prefix) v=$(wt_input "Pfad, der jedem Request vorangestellt wird (z.B. /phpmyadmin). Leer = keiner:" "$n_prefix") && n_prefix="$v" ;;
+      strip)  v=$(wt_input "Pfad, der vor der Weitergabe entfernt wird. Leer = keiner:" "$n_strip") && n_strip="$v" ;;
+      redirect) v=$(wt_input "Ziel-URL der Weiterleitung (z.B. https://neu.example.com). Leer = keine:" "$n_redirect") && n_redirect="$v" ;;
+      auth)
+        v=$(wt --menu "Passwortschutz (Basic-Auth) — aktuell: ${auth_disp}" 13 "$MENU_W" 3 \
+          set  "Benutzer und Passwort neu setzen" \
+          hash "Fertigen Eintrag user:hash eingeben" \
+          off  "Passwortschutz entfernen") || continue
+        case "$v" in
+          set)  v=$(menu_basic_auth_input) && n_auth="$v" ;;
+          hash) v=$(wt_input "Eintrag im Format user:hash (z.B. aus htpasswd -nb user pw):" "$n_auth") && n_auth="$v" ;;
+          off)  n_auth="" ;;
+        esac ;;
+      extra)
+        v=$(wt --menu "Extra-Pfade: eigener Pfad mit eigenem Backend (z.B. /phpmyadmin)"$'\n'"Aktuell: ${extras_disp}" 14 "$MENU_W" 2 \
+          add "Extra-Pfad hinzufügen oder ersetzen" \
+          del "Extra-Pfad entfernen") || continue
+        if [[ "$v" == add ]]; then
+          local ep eip eport
+          ep=$(wt_input "Pfad (mit führendem /):" "/") || continue
+          [[ "$ep" != /?* ]] && { wt_msg "Der Pfad muss mit / beginnen."; continue; }
+          eip=$(wt_input "Interne IP des Backends für ${ep}:" "$n_ip") || continue
+          eport=$(wt_input "Port des Backends für ${ep}:") || continue
+          [[ "$eport" =~ ^[0-9]+$ ]] || { wt_msg "Ungültiger Port: ${eport}"; continue; }
+          local spec="${ep}:${eip}:${eport}"
+          wt_yesno "Spricht dieses Backend HTTPS mit eigenem Zertifikat?" --defaultno && spec+=":insecure"
+          extra_flags+=("--extra-path=${spec}")
+          local kept=() e
+          for e in "${n_extras[@]}"; do [[ "${e%%:*}" != "$ep" ]] && kept+=("$e"); done
+          n_extras=("${kept[@]}" "$spec")
+        else
+          [[ ${#n_extras[@]} -eq 0 ]] && { wt_msg "Es sind keine Extra-Pfade konfiguriert."; continue; }
+          local eitems=() e
+          for e in "${n_extras[@]}"; do eitems+=("${e%%:*}" "→ ${e#*:}"); done
+          v=$(wt --menu "Welchen Extra-Pfad entfernen?" "$MENU_H" "$MENU_W" "$MENU_LH" "${eitems[@]}") || continue
+          extra_flags+=("--no-extra-path=${v}")
+          local kept=()
+          for e in "${n_extras[@]}"; do [[ "${e%%:*}" != "$v" ]] && kept+=("$e"); done
+          n_extras=("${kept[@]}")
+        fi ;;
+      apply)
+        local flags=()
+        [[ "$n_ip"   != "$cur_ip"   ]] && flags+=("--ip=${n_ip}")
+        [[ "$n_port" != "$cur_port" ]] && flags+=("--port=${n_port}")
+        if [[ "$n_insecure" != "$cur_insecure" ]]; then
+          if [[ "$n_insecure" == 1 ]]; then flags+=(--insecure); else flags+=(--secure); fi
+        fi
+        [[ "$n_ipv4" != "$cur_a" ]] && flags+=("--ipv4=${n_ipv4}")
+        if [[ "$n_ipv6" != "$cur_aaaa" ]]; then
+          if [[ -n "$n_ipv6" ]]; then flags+=("--ipv6=${n_ipv6}"); else flags+=(--no-ipv6); fi
+        fi
+        if [[ "$n_prefix" != "$cur_prefix" ]]; then
+          if [[ -n "$n_prefix" ]]; then flags+=("--prefix=${n_prefix}"); else flags+=(--no-prefix); fi
+        fi
+        if [[ "$n_strip" != "$cur_strip" ]]; then
+          if [[ -n "$n_strip" ]]; then flags+=("--strip-prefix=${n_strip}"); else flags+=(--no-strip-prefix); fi
+        fi
+        if [[ "$n_auth" != "$cur_basic_auth" ]]; then
+          if [[ -n "$n_auth" ]]; then flags+=("--basic-auth=${n_auth}"); else flags+=(--no-basic-auth); fi
+        fi
+        if [[ "$n_redirect" != "$cur_redirect" ]]; then
+          if [[ -n "$n_redirect" ]]; then flags+=("--redirect=${n_redirect}"); else flags+=(--no-redirect); fi
+        fi
+        flags+=("${extra_flags[@]}")
+        if [[ ${#flags[@]} -eq 0 ]]; then wt_msg "Keine Änderungen."; continue; fi
+        menu_run edit "$domain" "${flags[@]}" && return 0 ;;
+      back) return 0 ;;
+    esac
+  done
+}
+
+menu_service_add() {
+  local WT_TITLE="Dienst anlegen"
+  local domain ip port type v
+  domain=$(wt_input "Domain des neuen Dienstes (z.B. cloud.example.com):") || return 0
+  [[ -z "$domain" ]] && return 0
+  ip=$(wt_input "Interne IP des Backends (z.B. 192.168.1.130):") || return 0
+  [[ -z "$ip" ]] && return 0
+  port=$(wt_input "Port des Backends:") || return 0
+  [[ "$port" =~ ^[0-9]+$ ]] || { wt_msg "Ungültiger Port: ${port}"; return 0; }
+
+  type=$(wt --menu "Wie soll der Dienst erreichbar sein?" 15 "$MENU_W" 4 \
+    http     "Webdienst über Traefik (Standard)" \
+    tcp      "TCP-Dienst über Traefik (z.B. Datenbank, Spieleserver)" \
+    nat      "Nur DNS, kein Traefik (direkt per Port-Weiterleitung, z.B. Mumble)" \
+    internal "Nur intern: DNS zeigt auf die interne IP (nur per VPN erreichbar)") || return 0
+
+  local args=("$domain" "$ip" "$port")
+  case "$type" in
+    tcp)
+      v=$(wt_input "Port, auf dem Traefik den TCP-Dienst annimmt:" "$port") || return 0
+      args+=(--type=tcp "--tcp-listen-port=${v}") ;;
+    nat)      args+=(--no-traefik) ;;
+    internal) args+=(--internal) ;;
+  esac
+
+  if [[ "$type" != internal ]]; then
+    local checks=(
+      ipv4   "Andere öffentliche IP als ${PUBLIC_IPV4} (WAN2/WAN3)" OFF
+      ipv6   "IPv6 selbst angeben (sonst aus der IP abgeleitet)" OFF
+      noipv6 "Keinen AAAA-Record anlegen" OFF
+      nodns  "Kein DNS anlegen (nur Traefik)" OFF
+    )
+    if [[ "$type" == http ]]; then
+      checks+=(
+        insecure "Backend spricht HTTPS mit eigenem Zertifikat" OFF
+        auth     "Passwortschutz (Basic-Auth)" OFF
+        prefix   "Prefix / Strip-Prefix" OFF
+        redirect "Nur Weiterleitung auf eine andere URL" OFF
+      )
+    fi
+    local opts
+    opts=$(wt --separate-output --checklist "Zusätzliche Optionen (Leertaste = auswählen, Enter = weiter). Meist ist nichts davon nötig." \
+      "$MENU_H" "$MENU_W" "$MENU_LH" "${checks[@]}") || return 0
+    local o
+    while IFS= read -r o; do
+      case "$o" in
+        ipv4)     v=$(wt_input "Öffentliche IPv4 für den A-Record:") || return 0; args+=("--ipv4=${v}") ;;
+        ipv6)     v=$(wt_input "IPv6 (volle Adresse, ::CTID oder CTID):") || return 0; args+=("--ipv6=${v}") ;;
+        noipv6)   args+=(--no-ipv6) ;;
+        nodns)    args+=(--no-dns) ;;
+        insecure) args+=(--insecure) ;;
+        auth)     v=$(menu_basic_auth_input) || return 0; args+=("--basic-auth=${v}") ;;
+        prefix)
+          v=$(wt_input "Prefix: Pfad, der jedem Request vorangestellt wird (leer = keiner):") || return 0
+          [[ -n "$v" ]] && args+=("--prefix=${v}")
+          v=$(wt_input "Strip-Prefix: Pfad, der vor der Weitergabe entfernt wird (leer = keiner):") || return 0
+          [[ -n "$v" ]] && args+=("--strip-prefix=${v}") ;;
+        redirect) v=$(wt_input "Ziel-URL (z.B. https://neu.example.com):") || return 0; args+=("--redirect=${v}") ;;
+      esac
+    done <<< "$opts"
+  fi
+
+  menu_run add-service "${args[@]}" || true
+}
+
+menu_remove() {
+  local WT_TITLE="Dienst/Domain entfernen"
+  local how domain
+  how=$(wt --menu "Was soll entfernt werden?" 12 "$MENU_W" 2 \
+    list   "Dienst aus der Liste wählen" \
+    manual "Domain eingeben (z.B. eigene Zone oder Dienst ohne Traefik)") || return 0
+  if [[ "$how" == list ]]; then
+    domain=$(menu_pick_service "Welchen Dienst entfernen?") || return 0
+  else
+    domain=$(wt_input "Domain:") || return 0
+    [[ -z "$domain" ]] && return 0
+  fi
+  # remove fragt im Terminal selbst nach und nennt, was genau gelöscht wird
+  menu_run remove "$domain" || true
+}
+
+# ── Cert-Targets ─────────────────────────────────────────────────────────────
+
+# $1 = Text, $2 = managed (nur per cert-target angelegte) | ssh (nur mit Host) | all
+menu_pick_target() {
+  local items=() name host domain tag
+  for name in $(printf '%s\n' "${!CERT_TARGETS[@]}" | sort); do
+    [[ "$2" == managed && -z "${MANAGED_CERT_TARGETS[$name]:-}" ]] && continue
+    [[ -n "${CONF_CERT_TARGET_NAMES[$name]:-}" ]] && [[ "$2" == managed ]] && continue
+    IFS=':' read -r host _ _ _ domain _ <<< "${CERT_TARGETS[$name]}"
+    [[ "$2" == ssh && -z "$host" ]] && continue
+    tag=""; [[ -n "${CONF_CERT_TARGET_NAMES[$name]:-}" ]] && tag="  [dns-mgr.conf]"
+    items+=("$name" "${domain} → ${host:-lokal}${tag}")
+  done
+  if [[ ${#items[@]} -eq 0 ]]; then
+    if [[ "$2" == managed ]]; then
+      wt_msg "Es gibt keine per Menü bzw. 'cert-target' angelegten Targets."$'\n\n'"Targets aus dns-mgr.conf (CERT_TARGETS) werden dort geändert."
+    else
+      wt_msg "Keine passenden Targets gefunden."
+    fi
+    return 1
+  fi
+  wt --menu "$1" "$MENU_H" "$MENU_W" "$MENU_LH" "${items[@]}"
+}
+
+# Domain aus acme.json wählen oder eingeben
+menu_pick_acme_domain() {
+  local items=() d
+  if [[ -f "$ACME_JSON" ]]; then
+    while IFS= read -r d; do
+      [[ -n "$d" ]] && items+=("$d" "")
+    done < <(jq -r --arg r "$ACME_RESOLVER" '.[$r].Certificates // [] | .[].domain.main' "$ACME_JSON" 2>/dev/null | sort)
+  fi
+  items+=("(eingeben)" "Domain selbst eingeben")
+  d=$(wt --default-item "${1:-}" --menu "Für welche Domain ist das Zertifikat? (Liste aus acme.json)" "$MENU_H" "$MENU_W" "$MENU_LH" "${items[@]}") || return 1
+  if [[ "$d" == "(eingeben)" ]]; then
+    d=$(wt_input "Domain (wie domain.main in acme.json):" "${1:-}") || return 1
+    [[ -z "$d" ]] && return 1
+  fi
+  printf '%s' "$d"
+}
+
+menu_cert_add() {
+  local WT_TITLE="Cert-Target anlegen"
+  local name domain host cert key reload v
+  name=$(wt_input "Name des Targets (frei wählbar, z.B. mumble):") || return 0
+  [[ -z "$name" ]] && return 0
+  [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || { wt_msg "Der Name darf nur Buchstaben, Ziffern, - und _ enthalten."; return 0; }
+  [[ -n "${CERT_TARGETS[$name]:-}" ]] && { wt_msg "Ein Target '${name}' gibt es schon."; return 0; }
+  domain=$(menu_pick_acme_domain) || return 0
+  host=$(wt_input "IP des Zielrechners (Zugriff per SSH als root)."$'\n'"Leer lassen, wenn die Dateien auf diesem Server liegen:") || return 0
+  cert=$(wt_input "Pfad der Zertifikatsdatei auf dem Ziel (Fullchain):" "/etc/ssl/${name}/fullchain.pem") || return 0
+  key=$(wt_input "Pfad der Key-Datei auf dem Ziel:" "$(dirname "$cert")/privkey.pem") || return 0
+  reload=$(wt_input "Befehl nach einem Update auf dem Ziel, z.B. systemctl restart mumble-server"$'\n'"Leer = keiner:") || return 0
+
+  local args=("$name" "--domain=${domain}" "--cert=${cert}" "--key=${key}")
+  [[ -n "$host"   ]] && args+=("--host=${host}")
+  [[ -n "$reload" ]] && args+=("--reload=${reload}")
+
+  if wt_yesno "Besitzer oder Rechte der Dateien anpassen?"$'\n\n'"Standard: root:root, Zertifikat 0644, Key 0600."$'\n'"Nötig z.B., wenn der Dienst nicht als root läuft (Mumble: Gruppe mumble-server, 0640)." --defaultno; then
+    v=$(wt_input "Besitzer (User):" "root") || return 0;  [[ "$v" != root ]] && args+=("--owner=${v}")
+    v=$(wt_input "Gruppe:" "root") || return 0;           [[ "$v" != root ]] && args+=("--group=${v}")
+    v=$(wt_input "Rechte Zertifikat:" "0644") || return 0; [[ "$v" != 0644 ]] && args+=("--cert-mode=${v}")
+    v=$(wt_input "Rechte Key:" "0600") || return 0;        [[ "$v" != 0600 ]] && args+=("--key-mode=${v}")
+  fi
+  if [[ -n "$host" ]]; then
+    wt_yesno "SSH-Zugang zu root@${host} prüfen und bei Bedarf den Key übertragen?"$'\n\n'"Dabei wird ggf. einmal das root-Passwort von ${host} abgefragt." || args+=(--no-ssh-setup)
+  fi
+  wt_yesno "Zertifikat direkt einmal deployen (Test)?" || args+=(--no-deploy)
+
+  menu_run cert-target add "${args[@]}" || true
+  cert_targets_load
+}
+
+menu_cert_edit() {
+  local WT_TITLE="Cert-Target ändern"
+  local name; name=$(menu_pick_target "Welches Target ändern?" managed) || return 0
+  local old="${MANAGED_CERT_TARGETS[$name]}"
+  local c_host c_cert c_key c_reload c_domain c_owner c_group c_cmode c_kmode
+  IFS=':' read -r c_host c_cert c_key c_reload c_domain c_owner c_group c_cmode c_kmode <<< "$old"
+  c_owner="${c_owner:-root}"; c_group="${c_group:-root}"; c_cmode="${c_cmode:-0644}"; c_kmode="${c_kmode:-0600}"
+  local n_host="$c_host" n_cert="$c_cert" n_key="$c_key" n_reload="$c_reload" n_domain="$c_domain"
+  local n_owner="$c_owner" n_group="$c_group" n_cmode="$c_cmode" n_kmode="$c_kmode"
+  local sel="domain" v
+
+  while true; do
+    sel=$(WT_TITLE="Cert-Target ändern: ${name}" wt --default-item "$sel" --menu \
+      "Wert auswählen und ändern. Geänderte Werte sind mit * markiert." "$MENU_H" "$MENU_W" "$MENU_LH" \
+      domain "$(menu_mark "$n_domain" "$c_domain")Domain:      ${n_domain}" \
+      host   "$(menu_mark "$n_host" "$c_host")Host:        ${n_host:-lokal}" \
+      cert   "$(menu_mark "$n_cert" "$c_cert")Zertifikat:  ${n_cert}" \
+      key    "$(menu_mark "$n_key" "$c_key")Key:         ${n_key}" \
+      reload "$(menu_mark "$n_reload" "$c_reload")Reload:      ${n_reload:-<keiner>}" \
+      owner  "$(menu_mark "${n_owner}:${n_group}" "${c_owner}:${c_group}")Besitzer:    ${n_owner}:${n_group}" \
+      modes  "$(menu_mark "${n_cmode}/${n_kmode}" "${c_cmode}/${c_kmode}")Rechte:      Zertifikat ${n_cmode}, Key ${n_kmode}" \
+      apply  "→ Änderungen übernehmen" \
+      back   "← Abbrechen") || return 0
+    case "$sel" in
+      domain) v=$(menu_pick_acme_domain "$n_domain") && n_domain="$v" ;;
+      host)   v=$(wt_input "IP des Zielrechners (leer = lokal):" "$n_host") && n_host="$v" ;;
+      cert)   v=$(wt_input "Pfad der Zertifikatsdatei:" "$n_cert") && [[ -n "$v" ]] && n_cert="$v" ;;
+      key)    v=$(wt_input "Pfad der Key-Datei:" "$n_key") && [[ -n "$v" ]] && n_key="$v" ;;
+      reload) v=$(wt_input "Befehl nach einem Update (leer = keiner):" "$n_reload") && n_reload="$v" ;;
+      owner)
+        v=$(wt_input "Besitzer (User):" "$n_owner") && [[ -n "$v" ]] && n_owner="$v"
+        v=$(wt_input "Gruppe:" "$n_group") && [[ -n "$v" ]] && n_group="$v" ;;
+      modes)
+        v=$(wt_input "Rechte Zertifikat (z.B. 0644):" "$n_cmode") && [[ -n "$v" ]] && n_cmode="$v"
+        v=$(wt_input "Rechte Key (z.B. 0600):" "$n_kmode") && [[ -n "$v" ]] && n_kmode="$v" ;;
+      apply)
+        local flags=()
+        [[ "$n_domain" != "$c_domain" ]] && flags+=("--domain=${n_domain}")
+        if [[ "$n_host" != "$c_host" ]]; then
+          if [[ -n "$n_host" ]]; then flags+=("--host=${n_host}"); else flags+=(--local); fi
+        fi
+        [[ "$n_cert" != "$c_cert" ]] && flags+=("--cert=${n_cert}")
+        [[ "$n_key"  != "$c_key"  ]] && flags+=("--key=${n_key}")
+        if [[ "$n_reload" != "$c_reload" ]]; then
+          if [[ -n "$n_reload" ]]; then flags+=("--reload=${n_reload}"); else flags+=(--no-reload); fi
+        fi
+        [[ "$n_owner" != "$c_owner" ]] && flags+=("--owner=${n_owner}")
+        [[ "$n_group" != "$c_group" ]] && flags+=("--group=${n_group}")
+        [[ "$n_cmode" != "$c_cmode" ]] && flags+=("--cert-mode=${n_cmode}")
+        [[ "$n_kmode" != "$c_kmode" ]] && flags+=("--key-mode=${n_kmode}")
+        if [[ ${#flags[@]} -eq 0 ]]; then wt_msg "Keine Änderungen."; continue; fi
+        wt_yesno "Zertifikat danach einmal deployen (Test)?" || flags+=(--no-deploy)
+        menu_run cert-target edit "$name" "${flags[@]}" || continue
+        cert_targets_load
+        return 0 ;;
+      back) return 0 ;;
+    esac
+  done
+}
+
+menu_certs() {
+  local sel="list" name
+  while true; do
+    sel=$(WT_TITLE="Cert-Targets" wt --default-item "$sel" --menu \
+      "Cert-Targets: Ziele, auf die dns-mgr Zertifikate aus Traefik kopiert (z.B. Mailcow, Mumble, coturn)." \
+      "$MENU_H" "$MENU_W" "$MENU_LH" \
+      list   "Targets anzeigen" \
+      add    "Target anlegen" \
+      edit   "Target ändern" \
+      remove "Target löschen" \
+      ssh    "SSH-Zugang zu einem Target einrichten/prüfen" \
+      back   "← Zurück") || return 0
+    case "$sel" in
+      list)   menu_show_output "Cert-Targets" cert-target list ;;
+      add)    menu_cert_add ;;
+      edit)   menu_cert_edit ;;
+      remove)
+        name=$(WT_TITLE="Cert-Target löschen" menu_pick_target "Welches Target löschen? Die Dateien auf dem Ziel bleiben erhalten." managed) || continue
+        menu_run cert-target remove "$name" --force || true
+        cert_targets_load ;;
+      ssh)
+        name=$(WT_TITLE="SSH-Zugang" menu_pick_target "Für welches Target den SSH-Zugang prüfen/einrichten?" ssh) || continue
+        menu_run cert-target ssh-setup "$name" || true ;;
+      back) return 0 ;;
+    esac
+  done
+}
+
+menu_deploy() {
+  local WT_TITLE="Zertifikate deployen"
+  local items=(all "Alle Targets") name host domain
+  for name in $(printf '%s\n' "${!CERT_TARGETS[@]}" | sort); do
+    IFS=':' read -r host _ _ _ domain _ <<< "${CERT_TARGETS[$name]}"
+    items+=("$name" "${domain} → ${host:-lokal}")
+  done
+  local sel; sel=$(wt --menu "Welche Zertifikate deployen? Unveränderte Dateien werden übersprungen." "$MENU_H" "$MENU_W" "$MENU_LH" "${items[@]}") || return 0
+  local args=(deploy-certs)
+  [[ "$sel" != all ]] && args+=(--target "$sel")
+  wt_yesno "Erzwingen?"$'\n\n'"Dann werden die Dateien neu geschrieben und die Dienste neu gestartet, auch wenn sich nichts geändert hat." --defaultno \
+    && args+=(--force)
+  menu_run "${args[@]}" || true
+}
+
+menu_overview() {
+  local sel="zones" d
+  while true; do
+    sel=$(WT_TITLE="Übersicht" wt --default-item "$sel" --menu "Was anzeigen?" "$MENU_H" "$MENU_W" "$MENU_LH" \
+      zones   "Zonen und Traefik-Configs" \
+      service "Details zu einem Dienst" \
+      certs   "Cert-Targets und alle Zertifikate" \
+      split   "Split-DNS-Einträge in der pfSense" \
+      back    "← Zurück") || return 0
+    case "$sel" in
+      zones)   menu_show_output "Zonen und Traefik-Configs" list ;;
+      service) d=$(menu_pick_service "Welcher Dienst?") && menu_show_output "Dienst: ${d}" edit "$d" ;;
+      certs)   menu_show_output "Cert-Targets und Zertifikate" cert-list ;;
+      split)   menu_show_output "Split-DNS (pfSense)" list-split-dns ;;
+      back)    return 0 ;;
+    esac
+  done
+}
+
+cmd_menu() {
+  command -v whiptail &>/dev/null || die "menu: whiptail fehlt — apt install whiptail"
+  [[ -t 0 && -t 1 ]] || die "menu: braucht ein interaktives Terminal"
+  menu_init
+  local sel="svc-edit"
+  while true; do
+    sel=$(WT_TITLE="Hauptmenü" wt --default-item "$sel" --menu \
+      "Was möchtest du tun? (Pfeiltasten + Enter, ESC = zurück)" "$MENU_H" "$MENU_W" "$MENU_LH" \
+      svc-add  "Dienst anlegen" \
+      svc-edit "Dienst ändern" \
+      remove   "Dienst/Domain entfernen" \
+      certs    "Cert-Targets verwalten" \
+      deploy   "Zertifikate deployen" \
+      overview "Übersicht anzeigen" \
+      quit     "Beenden") || break
+    case "$sel" in
+      svc-add)  menu_service_add ;;
+      svc-edit) menu_service_edit ;;
+      remove)   menu_remove ;;
+      certs)    menu_certs ;;
+      deploy)   menu_deploy ;;
+      overview) menu_overview ;;
+      quit)     break ;;
+    esac
+  done
+  clear || true
+}
+
+### ═══════════════════════════════════════════════════════════════════════════
 ### DISPATCHER
 ### ═══════════════════════════════════════════════════════════════════════════
+
+# Ohne Argumente im Terminal: Menü (Cron/Scripte rufen immer mit Argumenten auf)
+if [[ $# -eq 0 && -t 0 && -t 1 ]] && command -v whiptail &>/dev/null; then
+  set -- menu
+fi
 
 case "${1:-help}" in
   add-web)       shift; cmd_add_web "$@" ;;
@@ -2622,6 +3180,7 @@ case "${1:-help}" in
   watch-certs)     shift; cmd_watch_certs "$@" ;;
   cert-list)       cmd_cert_list ;;
   cert-target)     shift; cmd_cert_target "$@" ;;
+  menu)            cmd_menu ;;
   list)            cmd_list ;;
   enable-hsts)     cmd_enable_hsts ;;
   disable-hsts)    cmd_disable_hsts ;;
@@ -2632,6 +3191,11 @@ case "${1:-help}" in
   help|--help|-h|*)
     cat <<'HELP'
 dns-mgr — DNS · Traefik · Zertifikate
+
+MENÜ
+  dns-mgr            (ohne Argumente, im Terminal) bzw. dns-mgr menu
+      Menü für Dienste, Cert-Targets, Deploy und Übersicht — fragt die
+      Werte ab und zeigt vor dem Ausführen den fertigen Befehl an.
 
 DOMAIN-VERWALTUNG
   add-web <domain> [--mail] [--ipv6=::XYZ]
