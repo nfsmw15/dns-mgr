@@ -19,7 +19,7 @@
 # Ort:    /usr/local/bin/dns-mgr  (LXC 120 / Traefik)
 # Rechte: chmod 750, chown root:root
 #
-# Version: 0.8.2
+# Version: 0.8.3
 # Abhängigkeiten: curl, jq, openssl, inotifywait (inotify-tools), ssh, scp
 # =============================================================================
 set -euo pipefail
@@ -848,7 +848,13 @@ REMOTE
   # "return 1" raus, TLSA würde sonst auf einen noch nicht live
   # deployten Cert zeigen (DANE ist fail-closed, das wäre schlimmer als
   # gar kein DANE).
-  [[ "$target_name" == "mailcow" ]] && publish_mailcow_tlsa "${tmp_dir}/cert.pem"
+  # Als if-Block statt "[[ ]] && ...": sonst gibt die Funktion für jedes
+  # andere Target den Status des fehlgeschlagenen Tests (1) zurück und
+  # deploy-certs zählt es als "übersprungen".
+  if [[ "$target_name" == "mailcow" ]]; then
+    publish_mailcow_tlsa "${tmp_dir}/cert.pem"
+  fi
+  return 0
 }
 
 ### ═══════════════════════════════════════════════════════════════════════════
@@ -1092,7 +1098,7 @@ cmd_add_mail_records() {
 
 cmd_add_service() {
   local domain="" backend_ip="" backend_port=""
-  local type="http" tcp_listen_port="" custom_ipv6="" no_dns=0 no_ipv6=0 insecure=0 no_traefik=0 explicit_zone=""
+  local type="http" tcp_listen_port="" custom_ipv6="" custom_ipv4="" no_dns=0 no_ipv6=0 insecure=0 no_traefik=0 explicit_zone=""
   local prefix="" strip_prefix="" basic_auth="" redirect_url="" internal=0
   local extra_paths=()  # Array von "pfad:ip:port[:insecure]"
 
@@ -1101,6 +1107,7 @@ cmd_add_service() {
       --type=*)            type="${arg#--type=}" ;;
       --tcp-listen-port=*) tcp_listen_port="${arg#--tcp-listen-port=}" ;;
       --ipv6=*)            custom_ipv6="${arg#--ipv6=}" ;;
+      --ipv4=*)            custom_ipv4="${arg#--ipv4=}" ;;
       --no-dns)            no_dns=1 ;;
       --no-ipv6)           no_ipv6=1 ;;
       --no-traefik)        no_traefik=1 ;;
@@ -1141,6 +1148,9 @@ cmd_add_service() {
   # Bei --internal: DNS zeigt auf interne Backend-IP statt PUBLIC_IPV4
   local dns_ipv4="$PUBLIC_IPV4"
   [[ $internal -eq 1 ]] && dns_ipv4="$backend_ip"
+  # --ipv4 hat Vorrang: Dienste auf einer anderen öffentlichen IP (WAN2/WAN3)
+  # bzw. von edit durchgereichter bestehender A-Record
+  [[ -n "$custom_ipv4" ]] && dns_ipv4="$custom_ipv4"
 
   if [[ $no_dns -eq 0 ]]; then
     local zone="${explicit_zone:-$(get_zone_for_domain "$domain")}"
@@ -1252,7 +1262,7 @@ cmd_edit_service() {
   local new_ip="$cur_ip" new_port="$cur_port" new_insecure=$cur_insecure
   local new_prefix="$cur_prefix" new_strip="$cur_strip"
   local new_basic_auth="$cur_basic_auth" new_redirect="$cur_redirect"
-  local new_ipv6="$cur_aaaa"
+  local new_ipv6="$cur_aaaa" new_ipv4="$cur_a"
   local new_extras=("${cur_extras[@]}")
 
   for arg in "$@"; do
@@ -1274,6 +1284,7 @@ cmd_edit_service() {
       --port=*)          new_port="${arg#--port=}" ;;
       --ipv6=*)          new_ipv6="${arg#--ipv6=}" ;;
       --no-ipv6)         new_ipv6="" ;;
+      --ipv4=*)          new_ipv4="${arg#--ipv4=}" ;;
       --insecure)        new_insecure=1 ;;
       --secure)          new_insecure=0 ;;
       --prefix=*)        new_prefix="${arg#--prefix=}" ;;
@@ -1305,13 +1316,14 @@ cmd_edit_service() {
   if [[ $# -eq 0 ]]; then
     echo ""
     log "Nur Anzeige — keine Änderungen angegeben."
-    log "Optionen: --ip= --port= --ipv6= --no-ipv6 --insecure --secure --prefix= --no-prefix --strip-prefix= --no-strip-prefix --basic-auth= --no-basic-auth --redirect= --no-redirect --extra-path=/pfad:ip:port[:insecure] --no-extra-path=/pfad --no-extra-paths"
+    log "Optionen: --ip= --port= --ipv4= --ipv6= --no-ipv6 --insecure --secure --prefix= --no-prefix --strip-prefix= --no-strip-prefix --basic-auth= --no-basic-auth --redirect= --no-redirect --extra-path=/pfad:ip:port[:insecure] --no-extra-path=/pfad --no-extra-paths"
     return 0
   fi
 
   echo ""
   echo "Neue Konfiguration: ${domain}"
   printf "  %-13s %s\n" "Backend:"      "${new_ip}:${new_port}$([ $new_insecure -eq 1 ] && echo ' (insecure)')"
+  printf "  %-13s %s\n" "IPv4 (DNS):"   "${new_ipv4:-<keiner>}"
   printf "  %-13s %s\n" "IPv6 (DNS):"   "${new_ipv6:-<keiner>}"
   printf "  %-13s %s\n" "Prefix:"       "${new_prefix:-<keiner>}"
   printf "  %-13s %s\n" "Strip-Prefix:" "${new_strip:-<keiner>}"
@@ -1321,7 +1333,9 @@ cmd_edit_service() {
   echo ""
 
   local flags=()
-  [[ -z "$cur_a" ]] && flags+=(--no-dns)
+  # Bestehenden A-Record immer explizit durchreichen — sonst setzt
+  # add-service ihn auf PUBLIC_IPV4 zurück (Dienste auf WAN2/WAN3 o.ä.)
+  if [[ -z "$cur_a" ]]; then flags+=(--no-dns); else flags+=("--ipv4=${new_ipv4}"); fi
   if [[ -n "$new_ipv6" ]]; then flags+=("--ipv6=${new_ipv6}"); else flags+=(--no-ipv6); fi
   [[ $new_insecure -eq 1  ]] && flags+=(--insecure)
   [[ -n "$new_prefix"     ]] && flags+=("--prefix=${new_prefix}")
@@ -2370,6 +2384,7 @@ DOMAIN-VERWALTUNG
       --type=tcp                TCP statt HTTP
       --tcp-listen-port=<p>     Pflicht bei TCP
       --ipv6=::CTID             IPv6 (Suffix, CTID oder volle Adresse)
+      --ipv4=<ip>               A-Record auf diese IP statt PUBLIC_IPV4 (z.B. WAN2/WAN3)
       --no-dns                  Nur Traefik, kein DNS
       --no-ipv6                 Nur A-Record, kein AAAA (für interne Dienste)
       --no-traefik              Nur DNS, keine Traefik-Route (Mumble, TS — direkt per NAT)
@@ -2391,6 +2406,7 @@ DOMAIN-VERWALTUNG
       Ohne Optionen: nur Anzeige der aktuellen Konfiguration.
       --ip=<ip>                 Backend-IP ändern
       --port=<port>             Backend-Port ändern
+      --ipv4=<ip>               A-Record (öffentliche IP) ändern — sonst bleibt er erhalten
       --ipv6=::CTID             IPv6 ändern
       --no-ipv6                 IPv6 entfernen
       --insecure / --secure     Backend-Zertifikatsprüfung um-/abschalten

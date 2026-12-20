@@ -179,6 +179,7 @@ dns-mgr add-service old.example.com 192.168.1.100 80 --redirect=https://new.exam
 # Bestehenden add-service-Eintrag ändern (nur angegebene Werte, Rest bleibt erhalten):
 dns-mgr edit cloud.example.com                         # nur Anzeige der aktuellen Config
 dns-mgr edit cloud.example.com --port=8081              # nur Port ändern
+dns-mgr edit turn.example.com --ipv4=203.0.113.79       # öffentliche IP (A-Record) ändern
 dns-mgr edit phpmyadmin.example.com --no-prefix         # Prefix entfernen
 dns-mgr edit cp.example.com --extra-path=/phpmyadmin:192.168.1.118:80   # Extra-Pfad hinzufügen
 dns-mgr edit cp.example.com --no-extra-path=/phpmyadmin                 # Extra-Pfad entfernen
@@ -424,6 +425,7 @@ Nach `systemctl reload nginx` sehen PHP und die nginx Access Logs die echte Clie
 | Option | Beschreibung |
 |---|---|
 | `--ipv6=::CTID` | IPv6-Suffix, CTID oder vollständige Adresse |
+| `--ipv4=<ip>` | A-Record auf diese IP statt `PUBLIC_IPV4` (z.B. Dienst auf WAN2/WAN3) |
 | `--no-dns` | Nur Traefik-Route, kein DNS |
 | `--no-ipv6` | Nur A-Record, kein AAAA |
 | `--no-traefik` | Nur DNS, keine Traefik-Route (für direkte NAT-Dienste) |

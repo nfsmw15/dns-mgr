@@ -181,6 +181,7 @@ dns-mgr add-service old.example.com 192.168.1.100 80 --redirect=https://new.exam
 # Change an existing add-service entry (only the given values, everything else is kept):
 dns-mgr edit cloud.example.com                         # just show the current config
 dns-mgr edit cloud.example.com --port=8081              # change only the port
+dns-mgr edit turn.example.com --ipv4=203.0.113.79       # change the public IP (A record)
 dns-mgr edit phpmyadmin.example.com --no-prefix         # remove the prefix
 dns-mgr edit cp.example.com --extra-path=/phpmyadmin:192.168.1.118:80   # add an extra path
 dns-mgr edit cp.example.com --no-extra-path=/phpmyadmin                 # remove an extra path
@@ -428,6 +429,7 @@ After `systemctl reload nginx`, PHP and the nginx access logs see the real clien
 | Option | Description |
 |---|---|
 | `--ipv6=::CTID` | IPv6 suffix, CTID or full address |
+| `--ipv4=<ip>` | A record points to this IP instead of `PUBLIC_IPV4` (e.g. a service on WAN2/WAN3) |
 | `--no-dns` | Traefik route only, no DNS |
 | `--no-ipv6` | A record only, no AAAA |
 | `--no-traefik` | DNS only, no Traefik route (for services exposed directly via NAT) |

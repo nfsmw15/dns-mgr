@@ -5,6 +5,15 @@ Alle wichtigen Änderungen an dns-mgr werden in dieser Datei dokumentiert.
 Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 das Projekt folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.3] - 2026-12-20
+
+### Hinzugefügt
+- `add-service --ipv4=<ip>` setzt den A-Record auf eine andere öffentliche IP als `PUBLIC_IPV4` (z.B. Dienste auf WAN2/WAN3). `edit --ipv4=<ip>` ändert ihn nachträglich; die Vorschau von `edit` zeigt den neuen A-Record mit an.
+
+### Behoben
+- **`edit` setzte den A-Record auf `PUBLIC_IPV4` zurück.** `edit` ruft intern `add-service` auf, gab den bestehenden A-Record aber nicht weiter. Dienste auf einer anderen öffentlichen IP verloren dadurch bei jedem `edit` ihre IP. Live aufgetreten bei `turn.nfsmw15.de` (.79 → .108). Jetzt wird der aktuelle A-Record per `--ipv4=` durchgereicht und bleibt erhalten.
+- **`deploy-certs` zählte erfolgreiche Targets als „übersprungen“.** Die letzte Zeile von `cert_deploy_target` (`[[ $target_name == "mailcow" ]] && …`) lieferte für alle anderen Targets Exit-Status 1. Betraf coturn, mumble, headwind usw. Die Zertifikate wurden trotzdem korrekt deployt, nur die Zusammenfassung war falsch.
+
 ## [0.8.2] - 2026-11-07
 
 ### Hinzugefügt
