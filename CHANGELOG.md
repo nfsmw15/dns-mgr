@@ -5,6 +5,11 @@ Alle wichtigen Änderungen an dns-mgr werden in dieser Datei dokumentiert.
 Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 das Projekt folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-20
+
+### Geändert
+- `cert-target list` zeigt nur noch die Targets. Bisher hing wie bei `cert-list` die komplette Zertifikatsliste aus `acme.json` dran (live rund 50 Einträge). `cert-list` zeigt weiter beides.
+
 ## [0.9.0] - 2026-12-20
 
 ### Hinzugefügt

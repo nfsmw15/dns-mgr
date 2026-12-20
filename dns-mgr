@@ -19,7 +19,7 @@
 # Ort:    /usr/local/bin/dns-mgr  (LXC 120 / Traefik)
 # Rechte: chmod 750, chown root:root
 #
-# Version: 0.9.0
+# Version: 0.9.1
 # Abhängigkeiten: curl, jq, openssl, inotifywait (inotify-tools), ssh, scp
 # =============================================================================
 set -euo pipefail
@@ -1728,7 +1728,9 @@ cmd_watch_certs() {
 ### KOMMANDO: cert-list
 ### ═══════════════════════════════════════════════════════════════════════════
 
-cmd_cert_list() {
+# Nur die Targets — "cert-target list" zeigt nur das, "cert-list" zusätzlich
+# alle Zertifikate aus acme.json
+cert_targets_print() {
   echo ""
   echo "Konfigurierte Cert-Targets:"
   printf "  %-15s  %-35s  %-16s  %s\n" "NAME" "MAIN-DOMAIN" "HOST" "QUELLE"
@@ -1743,6 +1745,11 @@ cmd_cert_list() {
     [[ -n "${CONF_CERT_TARGET_NAMES[$name]:-}" ]] && \
       warn "Target '${name}' steht in dns-mgr.conf und in ${CERT_TARGETS_FILE} — der Eintrag aus dns-mgr.conf gilt"
   done
+  return 0
+}
+
+cmd_cert_list() {
+  cert_targets_print
 
   echo ""
   echo "Zertifikate in acme.json:"
@@ -1928,7 +1935,7 @@ cmd_cert_target() {
 
   case "$sub" in
     list|"")
-      cmd_cert_list ;;
+      cert_targets_print ;;
 
     add)
       [[ -z "$name" || "$name" == -* ]] && die "cert-target add: Name fehlt — dns-mgr cert-target add <name> --domain=... --cert=... --key=... [--host=...]"
@@ -2723,7 +2730,7 @@ ZERTIFIKATE
       Ohne Optionen nur Anzeige. Zusätzlich: --local, --no-reload
   cert-target remove <name> [--force]
   cert-target ssh-setup <name>  SSH-Key-Login (erneut) einrichten
-  cert-target list              wie cert-list
+  cert-target list              nur die Targets (cert-list zeigt zusätzlich acme.json)
 
   watch-certs [--settle=<sek>]
       Dauerhaft: acme.json überwachen, bei Änderung deployen
