@@ -50,9 +50,9 @@ SOA_HOSTMASTER="hostmaster.DEINE-HAUPTDOMAIN.tld."
 NS_RECORDS=(
   "ns1.DEINE-HAUPTDOMAIN.tld."
   "ns2.DEINE-HAUPTDOMAIN.tld."         # VPS Fremd-Hoster Secondary NS
-  "helium.ns.hetzner.de."
-  "oxygen.ns.hetzner.com."
-  "hydrogen.ns.hetzner.com."
+  "ns1.first-ns.de."             # Hetzner Secondary NS
+  "robotns2.second-ns.de."
+  "robotns3.second-ns.com."
 )
 
 # ── Zertifikat-Deployment-Targets ────────────────────────────────────────────
@@ -104,6 +104,15 @@ CERT_TARGETS=(
 PFSENSE_HOST=""           # z.B. 192.168.1.1
 PFSENSE_USER=""           # pfSense Admin-Benutzername (z.B. admin)
 PFSENSE_PASS=""           # pfSense Admin-Passwort
+
+# ── Hetzner Secondary DNS (optional) ─────────────────────────────────────────
+# Legt neue Zonen automatisch als sekundäre Zone bei Hetzner an und löscht
+# sie dort beim Entfernen wieder. Leer lassen = deaktiviert.
+# Token: Hetzner Console → Projekt mit den DNS-Zonen → Sicherheit → API-Tokens
+# (Read & Write). Er gilt für das GANZE Projekt, auch für Server darin —
+# am besten liegen die DNS-Zonen in einem eigenen Projekt.
+HCLOUD_TOKEN=""
+HETZNER_PRIMARY_IP=""     # öffentliche IP des PowerDNS, leer = PUBLIC_IPV4
 
 # ── HSTS (optional) ───────────────────────────────────────────────────────────
 # Aktivieren: HSTS_MAX_AGE setzen, dann: dns-mgr enable-hsts

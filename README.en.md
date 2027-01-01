@@ -135,7 +135,9 @@ SOA_HOSTMASTER="hostmaster.YOUR-DOMAIN.tld."
 NS_RECORDS=(
   "ns1.YOUR-DOMAIN.tld."
   "ns2.YOUR-DOMAIN.tld."
-  "helium.ns.hetzner.de."
+  "ns1.first-ns.de."             # Hetzner Secondary NS
+  "robotns2.second-ns.de."
+  "robotns3.second-ns.com."
 )
 
 # Certificate deployment
@@ -309,6 +311,32 @@ dns-mgr remove pve.example.com
 |--------|--------------|---------|
 | External (internet) | Public DNS | PUBLIC_IPV4 → Traefik → backend |
 | Internal (LAN) | pfSense Unbound | 192.168.1.50 → backend directly |
+
+---
+
+## Hetzner secondary DNS
+
+Hetzner's secondary name servers (`ns1.first-ns.de`, `robotns2.second-ns.de`, `robotns3.second-ns.com`) only fetch a zone once it exists as a **secondary zone** in the Hetzner Console. Otherwise they answer `REFUSED` and the registry (e.g. DENIC) rejects the delegation. With an API token, dns-mgr takes care of this:
+
+```bash
+# In /etc/dns-mgr/dns-mgr.conf:
+HCLOUD_TOKEN="..."        # Read & Write, from the project holding the DNS zones
+HETZNER_PRIMARY_IP=""     # public IP of PowerDNS, empty = PUBLIC_IPV4
+```
+
+The token is valid for the whole Hetzner project, including any servers in it. Ideally keep the DNS zones in a project of their own.
+
+- New zones (`add-web`, `add-mail`, `add-service`, `hestia-sync`, `mailcow-sync`) are created at Hetzner automatically. An error there does not abort the setup; you get a warning and a notification.
+- When a whole zone is deleted (`remove`, cleanup in `hestia-sync`), the secondary zone is deleted too — but only if it uses your own primary.
+- Existing zones at Hetzner are never modified.
+
+```bash
+dns-mgr hetzner-sync --dry-run      # show what is missing
+dns-mgr hetzner-sync                # create missing secondary zones
+dns-mgr hetzner-sync example.com    # a single domain
+```
+
+dns-mgr does not set the name servers at your registrar. The list there must match `NS_RECORDS`.
 
 ---
 
@@ -510,6 +538,10 @@ webserver-allow-from=192.168.1.120,127.0.0.1
 
 # Notify secondary name servers:
 also-notify=213.239.242.238,213.133.100.103,193.47.99.3
+
+# Allow AXFR for the secondaries only (default: localhost only).
+# Add your own NS2 (IPv4/IPv6):
+allow-axfr-ips=213.239.242.238,2a01:4f8:0:a101::a:1,213.133.100.103,2a01:4f8:0:1::5ddc:2,193.47.99.3,2001:67c:192c::add:a3
 ```
 
 ---

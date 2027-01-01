@@ -19,7 +19,7 @@
 # Ort:    /usr/local/bin/dns-mgr  (LXC 120 / Traefik)
 # Rechte: chmod 750, chown root:root
 #
-# Version: 0.10.1
+# Version: 0.11.1
 # Abhängigkeiten: curl, jq, openssl, inotifywait (inotify-tools), ssh, scp
 # =============================================================================
 set -euo pipefail
@@ -59,6 +59,12 @@ declare -A CERT_TARGETS=()
 PFSENSE_HOST=""
 PFSENSE_USER=""
 PFSENSE_PASS=""
+
+# ── Hetzner Secondary DNS (optional) ──────────────────────────────────────────
+# Leer lassen = Funktion deaktiviert.
+HCLOUD_TOKEN=""          # API-Token (Read & Write) des Projekts mit den DNS-Zonen
+HCLOUD_API="https://api.hetzner.cloud/v1"
+HETZNER_PRIMARY_IP=""    # IP, von der Hetzner per AXFR holt — leer = PUBLIC_IPV4
 
 # ── HSTS (optional) ───────────────────────────────────────────────────────────
 # Leer lassen = HSTS deaktiviert.
@@ -259,6 +265,131 @@ get_zone_for_domain() {
   echo ""
 }
 
+### ── Hetzner Secondary DNS (optional) ─────────────────────────────────────────
+# Hetzners Secondary-Nameserver holen eine Zone erst per AXFR ab, wenn sie dort
+# als sekundäre Zone angelegt ist. Fehlt sie, antworten sie mit REFUSED und die
+# Registry (z.B. DENIC) lehnt die Delegation ab.
+
+hetzner_configured() { [[ -n "${HCLOUD_TOKEN:-}" ]]; }
+
+hetzner_primary_ip() { echo "${HETZNER_PRIMARY_IP:-$PUBLIC_IPV4}"; }
+
+# Liest Nameserver von stdin (einer pro Zeile) — Erfolg, wenn einer davon zu
+# Hetzners Secondary-Set gehört. helium/oxygen/hydrogen zählen bewusst nicht:
+# die bedienen nur primäre Zonen.
+hetzner_has_secondary_ns() {
+  grep -iE '^(ns1\.first-ns\.de|robotns2\.second-ns\.de|robotns3\.second-ns\.com)\.?$' >/dev/null
+}
+
+# hetzner_api <methode> <pfad> [json] — setzt HETZNER_CODE und HETZNER_BODY.
+# Der Token geht über einen Dateideskriptor, damit er nicht in "ps" auftaucht.
+HETZNER_CODE=""; HETZNER_BODY=""
+hetzner_api() {
+  local method="$1" path="$2" body="${3:-}" response
+  local -a opts=(-s --max-time 30 -X "$method" -H "Content-Type: application/json")
+  [[ -n "$body" ]] && opts+=(-d "$body")
+  response=$(curl "${opts[@]}" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$HCLOUD_TOKEN") \
+    -w $'\n%{http_code}' "${HCLOUD_API}${path}") || true
+  HETZNER_CODE="${response##*$'\n'}"
+  HETZNER_BODY="${response%$'\n'*}"
+}
+
+hetzner_error() {
+  local msg
+  msg=$(jq -r '.error | "\(.code): \(.message)"' <<< "$HETZNER_BODY" 2>/dev/null) || msg=""
+  [[ -z "$msg" || "$msg" == "null: null" ]] && msg="keine verwertbare Antwort"
+  echo "HTTP ${HETZNER_CODE}, ${msg}"
+}
+
+# Legt die sekundäre Zone an, falls sie fehlt. Bestehende Zonen werden nie
+# geändert. Rückgabe: 0 = vorhanden/angelegt, 1 = Fehler (Warnung ausgegeben).
+hetzner_create_secondary() {
+  local domain="$1" dry_run="${2:-0}" ip mode body
+  ip=$(hetzner_primary_ip)
+  if [[ -z "$ip" ]]; then
+    warn "Hetzner: weder HETZNER_PRIMARY_IP noch PUBLIC_IPV4 gesetzt"; return 1
+  fi
+
+  hetzner_api GET "/zones/${domain}"
+  case "$HETZNER_CODE" in
+    200)
+      mode=$(jq -r '.zone.mode // empty' <<< "$HETZNER_BODY" 2>/dev/null) || mode=""
+      if [[ "$mode" != "secondary" ]]; then
+        warn "Hetzner: Zone ${domain} existiert dort als '${mode:-unbekannt}' statt 'secondary' — wird nicht angefasst"
+        return 1
+      fi
+      if ! jq -e --arg ip "$ip" 'any(.zone.primary_nameservers[]?; .address == $ip)' \
+          <<< "$HETZNER_BODY" >/dev/null 2>&1; then
+        warn "Hetzner: sekundäre Zone ${domain} nutzt einen anderen Primary als ${ip} — wird nicht angefasst"
+        return 1
+      fi
+      info "Hetzner: sekundäre Zone ${domain} ist bereits vorhanden"
+      return 0 ;;
+    404) : ;;
+    *) warn "Hetzner: Zone ${domain} nicht abfragbar ($(hetzner_error))"; return 1 ;;
+  esac
+
+  if [[ "$dry_run" == 1 ]]; then
+    info "Hetzner: würde sekundäre Zone ${domain} anlegen (Primary ${ip})"; return 0
+  fi
+
+  body=$(jq -n --arg name "$domain" --arg ip "$ip" \
+    '{name: $name, mode: "secondary", primary_nameservers: [{address: $ip, port: 53}]}')
+  hetzner_api POST "/zones" "$body"
+  if [[ "$HETZNER_CODE" != 201 && "$HETZNER_CODE" != 200 ]]; then
+    warn "Hetzner: sekundäre Zone ${domain} nicht angelegt ($(hetzner_error))"
+    [[ "$HETZNER_CODE" == 409 ]] \
+      && warn "Hetzner: liegt die Zone evtl. in einem anderen Projekt als der API-Token?"
+    return 1
+  fi
+  log "Hetzner: sekundäre Zone ${domain} angelegt (Primary ${ip})"
+}
+
+# Entfernt die Kopie bei Hetzner — nur sekundäre Zonen, die von unserem
+# Primary stammen. Schlägt nie hart fehl.
+hetzner_delete_secondary() {
+  local domain="$1" ip
+  hetzner_configured || return 0
+  ip=$(hetzner_primary_ip)
+  hetzner_api GET "/zones/${domain}"
+  [[ "$HETZNER_CODE" == 404 ]] && return 0
+  if [[ "$HETZNER_CODE" != 200 ]]; then
+    warn "Hetzner: Zone ${domain} nicht abfragbar ($(hetzner_error)) — ggf. dort von Hand löschen"
+    return 0
+  fi
+  if ! jq -e --arg ip "$ip" '.zone.mode == "secondary"
+        and any(.zone.primary_nameservers[]?; .address == $ip)' \
+      <<< "$HETZNER_BODY" >/dev/null 2>&1; then
+    warn "Hetzner: Zone ${domain} ist keine sekundäre Zone von ${ip} — bleibt erhalten"
+    return 0
+  fi
+  hetzner_api DELETE "/zones/${domain}"
+  case "$HETZNER_CODE" in
+    200|201|204) log "Hetzner: sekundäre Zone ${domain} gelöscht" ;;
+    *) warn "Hetzner: sekundäre Zone ${domain} nicht gelöscht ($(hetzner_error))" ;;
+  esac
+  return 0
+}
+
+# Nach dem Anlegen einer PowerDNS-Zone. Ein Fehler bei Hetzner bricht das
+# Einrichten der Domain nicht ab; hetzner-sync holt es nach.
+hetzner_after_create_zone() {
+  local domain="$1"
+  hetzner_configured || return 0
+  # Here-String statt Pipe: mit "grep -q" in einer Pipe kann printf unter
+  # pipefail per SIGPIPE scheitern und so fälschlich "kein Treffer" melden
+  if ! hetzner_has_secondary_ns <<< "$(printf '%s\n' "${NS_RECORDS[@]}")"; then
+    warn "Hetzner: NS_RECORDS enthält keinen Hetzner-Secondary — ${domain} wird dort nicht angelegt"
+    return 0
+  fi
+  hetzner_create_secondary "$domain" \
+    || notify "dns-mgr: Hetzner-Zone fehlt" \
+      "Sekundäre Zone ${domain} konnte bei Hetzner nicht eingerichtet werden. Nachholen mit: dns-mgr hetzner-sync ${domain}"
+  info "Beim Registrar eintragen: ${NS_RECORDS[*]%.}"
+  return 0
+}
+
 create_zone() {
   local domain="$1"
   log "Lege Zone an: ${domain}"
@@ -272,6 +403,7 @@ create_zone() {
     || die "Zone ${domain} konnte nicht angelegt werden"
   set_record "$domain" "@" "SOA" \
     "${NS_RECORDS[0]} ${SOA_HOSTMASTER} $(date +%Y%m%d01) 3600 900 604800 300" 3600
+  hetzner_after_create_zone "$domain"
 }
 
 set_record() {
@@ -1047,6 +1179,8 @@ cmd_add_web() {
 cmd_add_mail_records() {
   local domain="$1"
   [[ -z "$domain" ]] && die "add-mail: Domain fehlt"
+  # Ohne MAIL_HOSTNAME würde der MX "10 ." (kaputt) — vor jeder Änderung abbrechen
+  [[ -z "${MAIL_HOSTNAME%.}" ]] && die "add-mail: MAIL_HOSTNAME ist in dns-mgr.conf nicht gesetzt (z.B. mail.example.com)"
 
   local zone; zone=$(get_zone_for_domain "$domain")
   if [[ -z "$zone" ]]; then
@@ -1064,7 +1198,11 @@ cmd_add_mail_records() {
     set_record "$zone" "$sub" "AAAA" "$MAILCOW_IPV6"
   done
 
-  set_record "$zone" "@" "MX" "10 mail.${domain}." 3600
+  # MX zeigt immer auf MAIL_HOSTNAME, nicht auf mail.<domain>: Postfix liefert
+  # nur das Zertifikat von MAIL_HOSTNAME aus. Ein abweichender MX-Name passt
+  # weder dazu noch zur MTA-STS-Policy — bei "enforce" stellen Gmail & Co.
+  # dann nicht mehr zu.
+  set_record "$zone" "@" "MX" "10 ${MAIL_HOSTNAME%.}." 3600
 
   # SPF gehört auf den Apex (@), nicht auf mail.*
   set_record "$zone" "@" "TXT" \
@@ -1528,6 +1666,8 @@ cmd_remove() {
   if [[ $force -eq 0 ]]; then
     local question="Zone ${domain} und Traefik-Config löschen?"
     [[ -n "$sub" ]] && question="A/AAAA-Records von ${domain} (in Zone ${rm_zone}) und Traefik-Config löschen?"
+    [[ -n "$rm_zone" && -z "$sub" ]] && hetzner_configured \
+      && question="Zone ${domain} (auch die sekundäre bei Hetzner) und Traefik-Config löschen?"
     [[ -z "$rm_zone" ]] && question="Keine DNS-Zone für ${domain} gefunden. Nur die Traefik-Config löschen?"
     read -r -p "${question} [j/N] " confirm
     [[ "$confirm" != "j" && "$confirm" != "J" ]] && { log "Abgebrochen"; exit 0; }
@@ -1542,6 +1682,7 @@ cmd_remove() {
     log "Keine DNS-Zone für ${domain} gefunden"
   elif [[ -z "$sub" ]]; then
     pdns_delete_zone "$domain"; log "Zone ${domain} gelöscht"
+    hetzner_delete_secondary "$domain"
   else
     # Gleiche Records wie beim Aufräumen in hestia-sync: A/AAAA der
     # Subdomain und von www.<sub> (legt add-web bei Subdomains mit an).
@@ -2203,6 +2344,7 @@ cmd_hestia_sync() {
           log "Zone ${zone} enthält weitere Records ($(echo "$foreign" | wc -l)) — bleibt erhalten, nur Web-Records entfernt"
         elif pdns_delete_zone "$zone" >/dev/null 2>&1; then
           log "Zone ${zone} gelöscht (keine weiteren Records vorhanden)"
+          hetzner_delete_secondary "$zone"
           notify "dns-mgr: Zone automatisch gelöscht" \
             "Zone ${zone} wurde gelöscht — Domain wurde in HestiaCP entfernt und die Zone enthielt keine weiteren Records."
         else
@@ -2286,9 +2428,9 @@ SOA_HOSTMASTER="hostmaster.DEINE-HAUPTDOMAIN.tld."
 NS_RECORDS=(
   "ns1.DEINE-HAUPTDOMAIN.tld."
   "ns2.DEINE-HAUPTDOMAIN.tld."   # VPS Fremd-Hoster Secondary NS
-  "helium.ns.hetzner.de."
-  "oxygen.ns.hetzner.com."
-  "hydrogen.ns.hetzner.com."
+  "ns1.first-ns.de."             # Hetzner Secondary NS
+  "robotns2.second-ns.de."
+  "robotns3.second-ns.com."
 )
 
 # ── Zertifikat-Deployment-Targets ────────────────────────────────────────────
@@ -2326,6 +2468,15 @@ CERT_TARGETS=(
 PFSENSE_HOST=""           # z.B. 192.168.1.1
 PFSENSE_USER=""           # pfSense Admin-Benutzername (z.B. admin)
 PFSENSE_PASS=""           # pfSense Admin-Passwort
+
+# ── Hetzner Secondary DNS (optional) ─────────────────────────────────────────
+# Legt neue Zonen automatisch als sekundaere Zone bei Hetzner an und loescht
+# sie dort beim Entfernen wieder. Leer lassen = deaktiviert.
+# Token: Hetzner Console → Projekt mit den DNS-Zonen → Sicherheit → API-Tokens
+# (Read & Write). Er gilt fuer das GANZE Projekt, auch fuer Server darin —
+# am besten liegen die DNS-Zonen in einem eigenen Projekt.
+HCLOUD_TOKEN=""
+HETZNER_PRIMARY_IP=""     # oeffentliche IP des PowerDNS, leer = PUBLIC_IPV4
 
 # ── HSTS (optional) ───────────────────────────────────────────────────────────
 # Leer lassen = HSTS deaktiviert.
@@ -2601,6 +2752,49 @@ echo json_encode(\$out);"
     | while IFS='|' read -r h d ip descr; do
         printf "  %-40s  %-15s  %s\n" "${h:+$h.}${d}" "$ip" "$descr"
       done
+}
+
+### ═══════════════════════════════════════════════════════════════════════════
+### KOMMANDO: hetzner-sync
+### Legt fehlende sekundäre Zonen bei Hetzner an (eine Domain oder alle
+### PowerDNS-Zonen, in deren NS-Records Hetzners Secondaries stehen)
+### ═══════════════════════════════════════════════════════════════════════════
+
+cmd_hetzner_sync() {
+  local only="" dry_run=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run) dry_run=1 ;;
+      -*) die "hetzner-sync: unbekannte Option ${arg}" ;;
+      *)  only="${arg%.}" ;;
+    esac
+  done
+  hetzner_configured || die "hetzner-sync: HCLOUD_TOKEN ist in dns-mgr.conf nicht gesetzt"
+
+  local zones
+  if [[ -n "$only" ]]; then
+    zone_exists "$only" || die "hetzner-sync: keine PowerDNS-Zone ${only}"
+    zones="$only"
+  else
+    zones=$(pdns_get "/servers/localhost/zones" | jq -r '.[].name' | sed 's/\.$//' | sort) \
+      || die "hetzner-sync: PowerDNS-Zonen nicht abrufbar"
+  fi
+
+  local z ns failed=0
+  while IFS= read -r z; do
+    [[ -z "$z" ]] && continue
+    if ! ns=$(pdns_get "/servers/localhost/zones/${z}." \
+        | jq -r --arg n "${z}." '.rrsets[] | select(.name == $n and .type == "NS") | .records[].content'); then
+      warn "Zone ${z} nicht lesbar — übersprungen"; failed=$((failed+1)); continue
+    fi
+    if ! hetzner_has_secondary_ns <<< "$ns"; then
+      info "${z}: keine Hetzner-Secondaries in den NS-Records — übersprungen"; continue
+    fi
+    hetzner_create_secondary "$z" "$dry_run" || failed=$((failed+1))
+  done <<< "$zones"
+
+  [[ $failed -gt 0 ]] && die "hetzner-sync: ${failed} Zone(n) mit Problemen (siehe Warnungen)"
+  log "Hetzner-Sync abgeschlossen"
 }
 
 ### ═══════════════════════════════════════════════════════════════════════════
@@ -2950,6 +3144,7 @@ menu_remove() {
     what="Für ${domain} gibt es keine DNS-Zone. Gelöscht wird nur die Traefik-Config."
   elif [[ "$rm_zone" == "$domain" ]]; then
     what="ACHTUNG: Die komplette DNS-Zone ${domain} wird gelöscht, mit allen Records (auch Mail, SRV, TXT, Subdomains). Dazu die Traefik-Configs der Domain."
+    hetzner_configured && what+=" Die sekundäre Zone bei Hetzner wird ebenfalls gelöscht."
     defaultno=1
   else
     what="Gelöscht werden die A/AAAA-Records von ${domain} und www.${domain} in der Zone ${rm_zone} sowie die Traefik-Config. Die Zone ${rm_zone} selbst bleibt erhalten."
@@ -3226,6 +3421,7 @@ case "${1:-help}" in
   disable-hsts)    cmd_disable_hsts ;;
   sync-split-dns)  shift; cmd_sync_split_dns "$@" ;;
   list-split-dns)  cmd_list_split_dns ;;
+  hetzner-sync)    shift; cmd_hetzner_sync "$@" ;;
   notify-test)     cmd_notify_test ;;
   init-config)     shift; cmd_init_config "${1:-}" ;;
   help|--help|-h|*)
@@ -3364,6 +3560,14 @@ SPLIT-DNS (pfSense Unbound)
 
   list-split-dns
       Zeigt alle aktuellen Unbound Host Overrides in pfSense
+
+HETZNER SECONDARY DNS
+  hetzner-sync [<domain>] [--dry-run]
+      Legt fehlende sekundäre Zonen bei Hetzner an (ohne Domain: alle
+      PowerDNS-Zonen mit Hetzner-Secondaries in den NS-Records).
+      Bestehende Zonen werden nicht geändert. Neue Zonen legen add-web,
+      add-mail, add-service und hestia-sync automatisch mit an.
+      Erfordert: HCLOUD_TOKEN in dns-mgr.conf
 
 BENACHRICHTIGUNGEN
   notify-test

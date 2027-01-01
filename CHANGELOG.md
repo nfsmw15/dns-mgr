@@ -5,6 +5,24 @@ Alle wichtigen Änderungen an dns-mgr werden in dieser Datei dokumentiert.
 Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 das Projekt folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2027-01-01
+
+### Behoben
+- **`add-mail` setzte den MX auf `mail.<domain>` statt auf `MAIL_HOSTNAME`.** An Mailcow wird nur das Zertifikat von `MAIL_HOSTNAME` verteilt; der MX passte damit weder zum Zertifikat noch zu einer MTA-STS-Policy mit `mx: <MAIL_HOSTNAME>`. Bei `mode: enforce` verweigern Server, die MTA-STS beachten, dann die Zustellung. Neue Domains bekommen jetzt den richtigen MX, bestehende Zonen müssen einmalig umgestellt werden.
+  Ist MTA-STS in Mailcow aktiv, muss auch der `mx:`-Eintrag der Policy auf `MAIL_HOSTNAME` zeigen. Die TLSA-Records unter `_25._tcp.mail.<domain>` der übrigen Domains werden damit nicht mehr gebraucht, schaden aber nicht.
+- `add-mail` bricht ab, wenn `MAIL_HOSTNAME` nicht gesetzt ist — sonst entstünde der MX `10 .`.
+- `hetzner_has_secondary_ns` liest per Here-String statt aus einer Pipe: `grep -q` konnte unter `pipefail` über SIGPIPE fälschlich „kein Hetzner-NS“ melden.
+
+## [0.11.0] - 2027-01-01
+
+### Hinzugefügt
+- **Hetzner Secondary DNS per API:** Ist `HCLOUD_TOKEN` gesetzt, wird jede neue PowerDNS-Zone automatisch als sekundäre Zone bei Hetzner angelegt. Bisher musste das von Hand passieren; ohne die Zone antworten Hetzners Nameserver mit `REFUSED` und die DENIC lehnt die Delegation ab (live aufgetreten bei `foxwave.de`). Beim Löschen einer kompletten Zone wird die sekundäre Zone mit entfernt.
+- `hetzner-sync [<domain>] [--dry-run]` legt fehlende sekundäre Zonen nachträglich an.
+
+### Behoben
+- Beispielconfig, `init-config` und READMEs nannten `helium`/`oxygen`/`hydrogen` als Nameserver. Die bedienen nur primäre Zonen bei Hetzner; für eigene Zonen per AXFR sind es `ns1.first-ns.de`, `robotns2.second-ns.de` und `robotns3.second-ns.com`.
+- READMEs: `allow-axfr-ips` fehlte in der PowerDNS-Konfiguration.
+
 ## [0.10.1] - 2026-12-21
 
 ### Behoben

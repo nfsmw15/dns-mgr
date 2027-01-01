@@ -133,7 +133,9 @@ SOA_HOSTMASTER="hostmaster.DEINE-DOMAIN.tld."
 NS_RECORDS=(
   "ns1.DEINE-DOMAIN.tld."
   "ns2.DEINE-DOMAIN.tld."
-  "helium.ns.hetzner.de."
+  "ns1.first-ns.de."             # Hetzner Secondary NS
+  "robotns2.second-ns.de."
+  "robotns3.second-ns.com."
 )
 
 # Zertifikat-Deployment
@@ -305,6 +307,32 @@ dns-mgr remove pve.nfsmw15.de
 |--------|--------------|---------|
 | Extern (Internet) | Öffentlicher DNS | PUBLIC_IPV4 → Traefik → Backend |
 | Intern (LAN) | pfSense Unbound | 192.168.1.50 → Backend direkt |
+
+---
+
+## Hetzner Secondary DNS
+
+Hetzners Secondary-Nameserver (`ns1.first-ns.de`, `robotns2.second-ns.de`, `robotns3.second-ns.com`) holen eine Zone erst ab, wenn sie in der Hetzner Console als **sekundäre Zone** angelegt ist. Fehlt sie, antworten sie mit `REFUSED`, und die Registry (z.B. DENIC) lehnt die Delegation ab. Mit einem API-Token übernimmt dns-mgr das:
+
+```bash
+# In /etc/dns-mgr/dns-mgr.conf:
+HCLOUD_TOKEN="..."        # Read & Write, aus dem Projekt mit den DNS-Zonen
+HETZNER_PRIMARY_IP=""     # öffentliche IP des PowerDNS, leer = PUBLIC_IPV4
+```
+
+Der Token gilt für das ganze Hetzner-Projekt, auch für Server darin. Am besten liegen die DNS-Zonen in einem eigenen Projekt.
+
+- Neue Zonen (`add-web`, `add-mail`, `add-service`, `hestia-sync`, `mailcow-sync`) werden automatisch auch bei Hetzner angelegt. Ein Fehler dort bricht das Einrichten nicht ab, es gibt eine Warnung und eine Benachrichtigung.
+- Wird eine komplette Zone gelöscht (`remove`, Aufräumen in `hestia-sync`), verschwindet auch die sekundäre Zone — aber nur, wenn sie vom eigenen Primary stammt.
+- Bestehende Zonen bei Hetzner werden nie geändert.
+
+```bash
+dns-mgr hetzner-sync --dry-run      # zeigt, was fehlt
+dns-mgr hetzner-sync                # fehlende sekundäre Zonen anlegen
+dns-mgr hetzner-sync example.com    # nur eine Domain
+```
+
+Die Nameserver beim Registrar trägt dns-mgr nicht ein. Dort muss dieselbe Liste stehen wie in `NS_RECORDS`.
 
 ---
 
@@ -506,6 +534,10 @@ webserver-allow-from=192.168.1.120,127.0.0.1
 
 # Secondary NS per NOTIFY informieren:
 also-notify=213.239.242.238,213.133.100.103,193.47.99.3
+
+# AXFR nur für die Secondaries erlauben (Standard: nur localhost).
+# Eigenen NS2 (IPv4/IPv6) ergänzen:
+allow-axfr-ips=213.239.242.238,2a01:4f8:0:a101::a:1,213.133.100.103,2a01:4f8:0:1::5ddc:2,193.47.99.3,2001:67c:192c::add:a3
 ```
 
 ---
