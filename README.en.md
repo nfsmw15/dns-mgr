@@ -220,8 +220,11 @@ dns-mgr hestia-sync
 # Check Mailcow domains:
 dns-mgr mailcow-sync
 
-# Sync MTA-STS IDs from the Mailcow database:
+# Sync MTA-STS IDs from the Mailcow database
+# (the policy itself is created in Mailcow: domain → Edit → MTA-STS):
 dns-mgr update-mta-sts
+# Delete _mta-sts for domains without an active policy in Mailcow:
+dns-mgr update-mta-sts --prune
 
 # Split DNS: reconcile all Traefik configs with pfSense Unbound:
 dns-mgr sync-split-dns

@@ -5,6 +5,14 @@ Alle wichtigen Änderungen an dns-mgr werden in dieser Datei dokumentiert.
 Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 das Projekt folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.4] - 2027-01-01
+
+### Behoben
+- **`add-mail` kündigte MTA-STS auch ohne Policy an.** Der `_mta-sts`-Record bekam eine selbst erzeugte ID (Zeitstempel), auch wenn in Mailcow für die Domain gar keine Policy existierte. Live gesehen bei spie-wittlich.de: `_mta-sts` stand seit August 2026 im DNS, die Policy wurde erst am 2027-01-01 angelegt. Jetzt fragt `add-mail` die Mailcow-Datenbank (wie `update-mta-sts`): Gibt es eine aktive Policy, wird `_mta-sts` mit deren ID gesetzt; sonst wird kein `_mta-sts` gesetzt (ein vorhandener entfernt) und ein Hinweis zum Anlegen in Mailcow ausgegeben. Ist Mailcow per SSH nicht erreichbar, bleibt `_mta-sts` unverändert.
+
+### Hinzugefügt
+- `update-mta-sts` meldet Mail-Domains, deren `_mta-sts` gesetzt ist, die in Mailcow aber keine aktive Policy haben. `update-mta-sts --prune` löscht diese Records.
+
 ## [0.11.3] - 2027-01-01
 
 ### Behoben

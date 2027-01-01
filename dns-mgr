@@ -19,7 +19,7 @@
 # Ort:    /usr/local/bin/dns-mgr  (LXC 120 / Traefik)
 # Rechte: chmod 750, chown root:root
 #
-# Version: 0.11.3
+# Version: 0.11.4
 # Abhängigkeiten: curl, jq, openssl, inotifywait (inotify-tools), ssh, scp
 # =============================================================================
 set -euo pipefail
@@ -464,20 +464,27 @@ get_dns_record() {
       '.rrsets[]? | select(.name==$name and .type==$type) | .records[0].content // empty'
 }
 
-get_mta_sts_id() {
-  local domain="$1"
+# mailcow_mta_sts_ids → je aktiver MTA-STS-Policy in Mailcow eine Zeile
+# "<domain><TAB><id>". Rückgabe ≠ 0, wenn Mailcow per SSH/DB nicht erreichbar ist
+# (Aufrufer müssen "keine Policy" und "unbekannt" unterscheiden können).
+mailcow_mta_sts_ids() {
+  local dbpass
+  dbpass=$(ssh root@"${MAILCOW_IP}" \
+    "grep DBPASS /opt/mailcow-dockerized/mailcow.conf | cut -d= -f2") || return 1
+  [[ -n "$dbpass" ]] || return 1
+  ssh root@"${MAILCOW_IP}" \
+    "docker compose -f /opt/mailcow-dockerized/docker-compose.yml exec -T mysql-mailcow \
+      mysql -u mailcow -p${dbpass} mailcow \
+      -sN -e 'SELECT domain, id FROM mta_sts WHERE active=1;' 2>/dev/null" || return 1
+}
+
+# mta_sts_state_set <domain> <id>  → ID in der State-Datei merken
+mta_sts_state_set() {
   mkdir -p "$STATE_DIR"
   [[ -f "$MTA_STS_STATE" ]] || echo "{}" > "$MTA_STS_STATE"
-  local existing; existing=$(jq -r --arg d "$domain" '.[$d] // empty' "$MTA_STS_STATE")
-  if [[ -n "$existing" ]]; then
-    echo "$existing"
-  else
-    local new_id; new_id=$(date +%Y%m%d%H%M%S)
-    local tmp; tmp=$(mktemp)
-    jq --arg d "$domain" --arg id "$new_id" '.[$d] = $id' "$MTA_STS_STATE" > "$tmp"
-    mv "$tmp" "$MTA_STS_STATE"
-    echo "$new_id"
-  fi
+  local tmp; tmp=$(mktemp)
+  jq --arg d "$1" --arg id "$2" '.[$d] = $id' "$MTA_STS_STATE" > "$tmp"
+  mv "$tmp" "$MTA_STS_STATE"
 }
 
 ### ═══════════════════════════════════════════════════════════════════════════
@@ -1298,8 +1305,26 @@ cmd_add_mail_records() {
   set_record "$zone" "_dmarc" "TXT" \
     "\"v=DMARC1; p=reject; rua=mailto:postmaster@${domain}; adkim=s; aspf=s\""
 
-  local mta_sts_id; mta_sts_id=$(get_mta_sts_id "$domain")
-  set_record "$zone" "_mta-sts" "TXT" "\"v=STSv1;id=${mta_sts_id};\""
+  # _mta-sts nur ankündigen, wenn Mailcow für die Domain eine aktive Policy
+  # hat — mit deren ID. Sonst zeigt der Record auf eine Policy, die es nicht
+  # gibt. Die Policy selbst wird in Mailcow angelegt, danach update-mta-sts.
+  local sts_ids mta_sts_id
+  if sts_ids=$(mailcow_mta_sts_ids); then
+    mta_sts_id=$(awk -F'\t' -v d="$domain" '$1 == d { print $2; exit }' <<< "$sts_ids")
+    if [[ -n "$mta_sts_id" ]]; then
+      set_record "$zone" "_mta-sts" "TXT" "\"v=STSv1;id=${mta_sts_id};\""
+      mta_sts_state_set "$domain" "$mta_sts_id"
+      info "MTA-STS: aktive Policy in Mailcow, ID ${mta_sts_id}"
+    else
+      delete_record "$zone" "_mta-sts" "TXT"
+      warn "MTA-STS: keine aktive Policy in Mailcow für ${domain} — _mta-sts nicht gesetzt"
+      info "Policy anlegen: Mailcow → E-Mail → Konfiguration → Domains → ${domain} → MTA-STS"
+      info "  (STSv1, enforce, MX ${MAIL_HOSTNAME%.}), danach: dns-mgr update-mta-sts"
+    fi
+  else
+    warn "MTA-STS: Mailcow-DB per SSH nicht erreichbar — _mta-sts unverändert"
+    info "Später nachholen mit: dns-mgr update-mta-sts"
+  fi
 
   set_record "$zone" "_smtp._tls" "TXT" \
     "\"v=TLSRPTv1; rua=mailto:tlsrpt@${domain}\""
@@ -1837,21 +1862,14 @@ cmd_mailcow_sync() {
 ### ═══════════════════════════════════════════════════════════════════════════
 
 cmd_update_mta_sts() {
+  local prune=0
+  [[ "${1:-}" == "--prune" ]] && prune=1
+  [[ -n "${1:-}" && $prune -eq 0 ]] && die "update-mta-sts: unbekannte Option '$1'"
   log "MTA-STS IDs aus Mailcow-Datenbank aktualisieren"
 
-  # DB-Zugangsdaten von Mailcow-Host lesen
-  local dbpass
-  dbpass=$(ssh root@"${MAILCOW_IP}" \
-    "grep DBPASS /opt/mailcow-dockerized/mailcow.conf | cut -d= -f2") \
-    || die "SSH zu ${MAILCOW_IP} fehlgeschlagen"
-
-  # Alle MTA-STS Eintraege aus der DB lesen
   local db_result
-  db_result=$(ssh root@"${MAILCOW_IP}" \
-    "docker compose -f /opt/mailcow-dockerized/docker-compose.yml exec -T mysql-mailcow \
-      mysql -u mailcow -p${dbpass} mailcow \
-      -sN -e 'SELECT domain, id FROM mta_sts WHERE active=1;' 2>/dev/null") \
-    || die "DB-Abfrage fehlgeschlagen"
+  db_result=$(mailcow_mta_sts_ids) \
+    || die "Mailcow-DB nicht erreichbar (SSH zu ${MAILCOW_IP} oder DB-Abfrage fehlgeschlagen)"
 
   local updated=0
   while IFS=$'\t' read -r domain mta_sts_id; do
@@ -1875,15 +1893,34 @@ cmd_update_mta_sts() {
     log "${domain}: MTA-STS ID aktualisieren: ${mta_sts_id}"
     set_record "$zone" "_mta-sts" "TXT" "\"v=STSv1;id=${mta_sts_id};\""
 
-    # State-Datei aktualisieren
-    mkdir -p "$STATE_DIR"
-    [[ -f "$MTA_STS_STATE" ]] || echo "{}" > "$MTA_STS_STATE"
-    local tmp; tmp=$(mktemp)
-    jq --arg d "$domain" --arg id "$mta_sts_id" '.[$d] = $id' "$MTA_STS_STATE" > "$tmp"
-    mv "$tmp" "$MTA_STS_STATE"
+    mta_sts_state_set "$domain" "$mta_sts_id"
 
     (( updated++ )) || true
   done <<< "$db_result"
+
+  # Umgekehrt: Mail-Domains, die _mta-sts ankündigen, aber in Mailcow keine
+  # aktive Policy haben. Ohne --prune nur melden — das Löschen soll bewusst
+  # passieren (z.B. Policy nur kurz deaktiviert).
+  local conf mail_host d txt orphans=0
+  for conf in "${TRAEFIK_CONF_DIR}"/mail-*.yml; do
+    [[ -f "$conf" ]] || continue
+    mail_host=$(grep -oP "Host\(\`\K[^\`]+" "$conf" | head -1 || true)
+    [[ "$mail_host" == mail.* ]] || continue
+    d="${mail_host#mail.}"
+    awk -F'\t' -v d="$d" '$1 == d { f = 1 } END { exit !f }' <<< "$db_result" && continue
+    txt=$(get_dns_record "_mta-sts.${d}" "TXT" || true)
+    [[ -z "$txt" ]] && continue
+    if [[ $prune -eq 1 ]]; then
+      delete_record "$d" "_mta-sts" "TXT"
+      log "${d}: _mta-sts gelöscht (keine aktive Policy in Mailcow)"
+    else
+      warn "${d}: _mta-sts ist gesetzt (${txt}), aber Mailcow hat keine aktive Policy"
+      (( orphans++ )) || true
+    fi
+  done
+  if [[ $orphans -gt 0 ]]; then
+    info "Policy in Mailcow anlegen, oder die Record(s) löschen mit: dns-mgr update-mta-sts --prune"
+  fi
 
   log "MTA-STS Update abgeschlossen — ${updated} Domain(s) aktualisiert"
 }
@@ -3576,8 +3613,9 @@ DOMAIN-VERWALTUNG
   mailcow-sync
       Mailcow-API pollen, neue Domains anlegen (fuer Cron)
 
-  update-mta-sts
-      MTA-STS IDs aus Mailcow API lesen und PowerDNS Records aktualisieren
+  update-mta-sts [--prune]
+      MTA-STS IDs aus der Mailcow-DB lesen und _mta-sts in PowerDNS aktualisieren.
+      Meldet Mail-Domains mit _mta-sts ohne aktive Policy; --prune löscht diese.
 
   hestia-sync
       HestiaCP-API pollen, neue/entfernte Web-Domains synchronisieren

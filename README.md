@@ -218,8 +218,11 @@ dns-mgr hestia-sync
 # Mailcow-Domains prüfen:
 dns-mgr mailcow-sync
 
-# MTA-STS IDs aus Mailcow-Datenbank synchronisieren:
+# MTA-STS IDs aus Mailcow-Datenbank synchronisieren
+# (die Policy selbst wird in Mailcow angelegt: Domain → Bearbeiten → MTA-STS):
 dns-mgr update-mta-sts
+# _mta-sts bei Domains ohne aktive Policy in Mailcow löschen:
+dns-mgr update-mta-sts --prune
 
 # Split-DNS: alle Traefik-Configs mit pfSense Unbound abgleichen:
 dns-mgr sync-split-dns
