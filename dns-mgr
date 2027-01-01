@@ -19,7 +19,7 @@
 # Ort:    /usr/local/bin/dns-mgr  (LXC 120 / Traefik)
 # Rechte: chmod 750, chown root:root
 #
-# Version: 0.11.1
+# Version: 0.11.2
 # Abhängigkeiten: curl, jq, openssl, inotifywait (inotify-tools), ssh, scp
 # =============================================================================
 set -euo pipefail
@@ -64,7 +64,7 @@ PFSENSE_PASS=""
 # Leer lassen = Funktion deaktiviert.
 HCLOUD_TOKEN=""          # API-Token (Read & Write) des Projekts mit den DNS-Zonen
 HCLOUD_API="https://api.hetzner.cloud/v1"
-HETZNER_PRIMARY_IP=""    # IP, von der Hetzner per AXFR holt — leer = PUBLIC_IPV4
+HETZNER_PRIMARY_IP=""    # IP(s), von denen Hetzner per AXFR holt (mehrere mit Leerzeichen) — leer = PUBLIC_IPV4
 
 # ── HSTS (optional) ───────────────────────────────────────────────────────────
 # Leer lassen = HSTS deaktiviert.
@@ -272,7 +272,12 @@ get_zone_for_domain() {
 
 hetzner_configured() { [[ -n "${HCLOUD_TOKEN:-}" ]]; }
 
-hetzner_primary_ip() { echo "${HETZNER_PRIMARY_IP:-$PUBLIC_IPV4}"; }
+# Eigene Primary-Adressen als JSON-Array. HETZNER_PRIMARY_IP darf mehrere
+# Adressen enthalten (Leerzeichen oder Komma getrennt), z.B. IPv4 + IPv6.
+hetzner_primary_ips() {
+  local list="${HETZNER_PRIMARY_IP:-$PUBLIC_IPV4}"
+  tr ', ' '\n\n' <<< "$list" | sed '/^$/d' | jq -R . | jq -sc .
+}
 
 # Liest Nameserver von stdin (einer pro Zeile) — Erfolg, wenn einer davon zu
 # Hetzners Secondary-Set gehört. helium/oxygen/hydrogen zählen bewusst nicht:
@@ -305,9 +310,10 @@ hetzner_error() {
 # Legt die sekundäre Zone an, falls sie fehlt. Bestehende Zonen werden nie
 # geändert. Rückgabe: 0 = vorhanden/angelegt, 1 = Fehler (Warnung ausgegeben).
 hetzner_create_secondary() {
-  local domain="$1" dry_run="${2:-0}" ip mode body
-  ip=$(hetzner_primary_ip)
-  if [[ -z "$ip" ]]; then
+  local domain="$1" dry_run="${2:-0}" ips ip_list mode body
+  ips=$(hetzner_primary_ips)
+  ip_list=$(jq -r 'join(", ")' <<< "$ips")
+  if [[ "$ips" == "[]" ]]; then
     warn "Hetzner: weder HETZNER_PRIMARY_IP noch PUBLIC_IPV4 gesetzt"; return 1
   fi
 
@@ -319,9 +325,9 @@ hetzner_create_secondary() {
         warn "Hetzner: Zone ${domain} existiert dort als '${mode:-unbekannt}' statt 'secondary' — wird nicht angefasst"
         return 1
       fi
-      if ! jq -e --arg ip "$ip" 'any(.zone.primary_nameservers[]?; .address == $ip)' \
+      if ! jq -e --argjson ips "$ips" 'any(.zone.primary_nameservers[]?; .address as $a | $ips | index($a))' \
           <<< "$HETZNER_BODY" >/dev/null 2>&1; then
-        warn "Hetzner: sekundäre Zone ${domain} nutzt einen anderen Primary als ${ip} — wird nicht angefasst"
+        warn "Hetzner: sekundäre Zone ${domain} nutzt keinen der eigenen Primaries (${ip_list}) — wird nicht angefasst"
         return 1
       fi
       info "Hetzner: sekundäre Zone ${domain} ist bereits vorhanden"
@@ -331,11 +337,11 @@ hetzner_create_secondary() {
   esac
 
   if [[ "$dry_run" == 1 ]]; then
-    info "Hetzner: würde sekundäre Zone ${domain} anlegen (Primary ${ip})"; return 0
+    info "Hetzner: würde sekundäre Zone ${domain} anlegen (Primary ${ip_list})"; return 0
   fi
 
-  body=$(jq -n --arg name "$domain" --arg ip "$ip" \
-    '{name: $name, mode: "secondary", primary_nameservers: [{address: $ip, port: 53}]}')
+  body=$(jq -n --arg name "$domain" --argjson ips "$ips" \
+    '{name: $name, mode: "secondary", primary_nameservers: [$ips[] | {address: ., port: 53}]}')
   hetzner_api POST "/zones" "$body"
   if [[ "$HETZNER_CODE" != 201 && "$HETZNER_CODE" != 200 ]]; then
     warn "Hetzner: sekundäre Zone ${domain} nicht angelegt ($(hetzner_error))"
@@ -343,25 +349,25 @@ hetzner_create_secondary() {
       && warn "Hetzner: liegt die Zone evtl. in einem anderen Projekt als der API-Token?"
     return 1
   fi
-  log "Hetzner: sekundäre Zone ${domain} angelegt (Primary ${ip})"
+  log "Hetzner: sekundäre Zone ${domain} angelegt (Primary ${ip_list})"
 }
 
 # Entfernt die Kopie bei Hetzner — nur sekundäre Zonen, die von unserem
 # Primary stammen. Schlägt nie hart fehl.
 hetzner_delete_secondary() {
-  local domain="$1" ip
+  local domain="$1" ips
   hetzner_configured || return 0
-  ip=$(hetzner_primary_ip)
+  ips=$(hetzner_primary_ips)
   hetzner_api GET "/zones/${domain}"
   [[ "$HETZNER_CODE" == 404 ]] && return 0
   if [[ "$HETZNER_CODE" != 200 ]]; then
     warn "Hetzner: Zone ${domain} nicht abfragbar ($(hetzner_error)) — ggf. dort von Hand löschen"
     return 0
   fi
-  if ! jq -e --arg ip "$ip" '.zone.mode == "secondary"
-        and any(.zone.primary_nameservers[]?; .address == $ip)' \
+  if ! jq -e --argjson ips "$ips" '.zone.mode == "secondary"
+        and any(.zone.primary_nameservers[]?; .address as $a | $ips | index($a))' \
       <<< "$HETZNER_BODY" >/dev/null 2>&1; then
-    warn "Hetzner: Zone ${domain} ist keine sekundäre Zone von ${ip} — bleibt erhalten"
+    warn "Hetzner: Zone ${domain} ist keine sekundäre Zone der eigenen Primaries ($(jq -r 'join(", ")' <<< "$ips")) — bleibt erhalten"
     return 0
   fi
   hetzner_api DELETE "/zones/${domain}"
@@ -2476,7 +2482,8 @@ PFSENSE_PASS=""           # pfSense Admin-Passwort
 # (Read & Write). Er gilt fuer das GANZE Projekt, auch fuer Server darin —
 # am besten liegen die DNS-Zonen in einem eigenen Projekt.
 HCLOUD_TOKEN=""
-HETZNER_PRIMARY_IP=""     # oeffentliche IP des PowerDNS, leer = PUBLIC_IPV4
+HETZNER_PRIMARY_IP=""     # oeffentliche IP(s) des PowerDNS, mehrere mit Leerzeichen
+                          # (z.B. "IPv4 IPv6"), leer = PUBLIC_IPV4
 
 # ── HSTS (optional) ───────────────────────────────────────────────────────────
 # Leer lassen = HSTS deaktiviert.

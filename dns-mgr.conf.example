@@ -112,7 +112,8 @@ PFSENSE_PASS=""           # pfSense Admin-Passwort
 # (Read & Write). Er gilt für das GANZE Projekt, auch für Server darin —
 # am besten liegen die DNS-Zonen in einem eigenen Projekt.
 HCLOUD_TOKEN=""
-HETZNER_PRIMARY_IP=""     # öffentliche IP des PowerDNS, leer = PUBLIC_IPV4
+HETZNER_PRIMARY_IP=""     # öffentliche IP(s) des PowerDNS, mehrere mit Leerzeichen
+                          # (z.B. "IPv4 IPv6"), leer = PUBLIC_IPV4
 
 # ── HSTS (optional) ───────────────────────────────────────────────────────────
 # Aktivieren: HSTS_MAX_AGE setzen, dann: dns-mgr enable-hsts

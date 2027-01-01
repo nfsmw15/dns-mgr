@@ -5,6 +5,11 @@ Alle wichtigen Änderungen an dns-mgr werden in dieser Datei dokumentiert.
 Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 das Projekt folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.2] - 2027-01-01
+
+### Geändert
+- **`HETZNER_PRIMARY_IP` nimmt mehrere Adressen an** (Leerzeichen oder Komma getrennt), z.B. `"94.130.50.108 2a01:4f8:10b:f101::119"`. Neue sekundäre Zonen bei Hetzner bekommen alle Adressen als Primary, damit Hetzner auch über IPv6 abgleichen kann. Eine Zone gilt als eigene, wenn eine dieser Adressen eingetragen ist (Vorgabe fürs Löschen und für `hetzner-sync`). Ohne Angabe gilt weiter `PUBLIC_IPV4`.
+
 ## [0.11.1] - 2027-01-01
 
 ### Behoben

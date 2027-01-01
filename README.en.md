@@ -321,7 +321,7 @@ Hetzner's secondary name servers (`ns1.first-ns.de`, `robotns2.second-ns.de`, `r
 ```bash
 # In /etc/dns-mgr/dns-mgr.conf:
 HCLOUD_TOKEN="..."        # Read & Write, from the project holding the DNS zones
-HETZNER_PRIMARY_IP=""     # public IP of PowerDNS, empty = PUBLIC_IPV4
+HETZNER_PRIMARY_IP=""     # public IP(s) of PowerDNS, e.g. "IPv4 IPv6", empty = PUBLIC_IPV4
 ```
 
 The token is valid for the whole Hetzner project, including any servers in it. Ideally keep the DNS zones in a project of their own.
