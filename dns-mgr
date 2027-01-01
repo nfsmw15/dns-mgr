@@ -19,7 +19,7 @@
 # Ort:    /usr/local/bin/dns-mgr  (LXC 120 / Traefik)
 # Rechte: chmod 750, chown root:root
 #
-# Version: 0.11.2
+# Version: 0.11.3
 # Abhängigkeiten: curl, jq, openssl, inotifywait (inotify-tools), ssh, scp
 # =============================================================================
 set -euo pipefail
@@ -1182,6 +1182,63 @@ cmd_add_web() {
 ### KOMMANDO: add-mail
 ### ═══════════════════════════════════════════════════════════════════════════
 
+# Web-Namen einer Mail-Domain per AAAA auf Traefik setzen (siehe add-mail)
+mail_set_web_aaaa() {
+  local zone="$1" domain="$2" sub name
+  if [[ -z "${TRAEFIK_IPV6:-}" ]]; then
+    warn "TRAEFIK_IPV6/IPV6_PREFIX nicht gesetzt — AAAA für autoconfig/autodiscover/webmail/mta-sts.${domain} übersprungen"
+    return 0
+  fi
+  for sub in autoconfig autodiscover webmail mta-sts; do
+    name="${sub}.${domain}"; name="${name%.${zone}}"
+    set_record "$zone" "$name" "AAAA" "$TRAEFIK_IPV6"
+  done
+}
+
+### ═══════════════════════════════════════════════════════════════════════════
+### KOMMANDO: fix-mail-records [--dry-run]
+### Einmalige Korrektur bestehender Mail-Domains (vor 0.11.3 angelegt):
+### AAAA der Web-Namen auf Traefik, _autodiscover-SRV auf MAIL_HOSTNAME.
+### ═══════════════════════════════════════════════════════════════════════════
+
+cmd_fix_mail_records() {
+  local dry_run=0
+  [[ "${1:-}" == "--dry-run" ]] && dry_run=1
+  [[ -n "${1:-}" && $dry_run -eq 0 ]] && die "fix-mail-records: unbekannte Option '$1'"
+  [[ -z "${MAIL_HOSTNAME%.}" ]] && die "fix-mail-records: MAIL_HOSTNAME ist nicht gesetzt"
+  [[ -z "${TRAEFIK_IPV6:-}" ]] && die "fix-mail-records: TRAEFIK_IPV6/IPV6_PREFIX ist nicht gesetzt"
+
+  local conf mail_host domain zone sub cur changes=0
+  local srv_want="0 1 443 ${MAIL_HOSTNAME%.}."
+  for conf in "${TRAEFIK_CONF_DIR}"/mail-*.yml; do
+    [[ -f "$conf" ]] || continue
+    mail_host=$(grep -oP "Host\(\`\K[^\`]+" "$conf" | head -1 || true)
+    [[ "$mail_host" == mail.* ]] || continue
+    domain="${mail_host#mail.}"
+    zone=$(get_zone_for_domain "$domain")
+    if [[ -z "$zone" ]]; then warn "${domain}: keine Zone gefunden — übersprungen"; continue; fi
+
+    for sub in autoconfig autodiscover webmail mta-sts; do
+      cur=$(get_dns_record "${sub}.${domain}" "AAAA" || true)
+      [[ "$cur" == "$TRAEFIK_IPV6" ]] && continue
+      info "${sub}.${domain} AAAA: ${cur:-<keiner>} → ${TRAEFIK_IPV6}"
+      (( changes++ )) || true
+    done
+    cur=$(get_dns_record "_autodiscover._tcp.${domain}" "SRV" || true)
+    if [[ -n "$cur" && "$cur" != "$srv_want" ]]; then
+      info "_autodiscover._tcp.${domain} SRV: ${cur} → ${srv_want}"
+      (( changes++ )) || true
+      [[ $dry_run -eq 0 ]] && set_record "$zone" "_autodiscover._tcp.${domain%.${zone}}" "SRV" "$srv_want" 3600
+    fi
+    [[ $dry_run -eq 0 ]] && mail_set_web_aaaa "$zone" "$domain"
+  done
+
+  if [[ $changes -eq 0 ]]; then log "Nichts zu ändern"
+  elif [[ $dry_run -eq 1 ]]; then log "${changes} Änderung(en) nötig — ausführen mit: dns-mgr fix-mail-records"
+  else log "${changes} Record(s) korrigiert"
+  fi
+}
+
 cmd_add_mail_records() {
   local domain="$1"
   [[ -z "$domain" ]] && die "add-mail: Domain fehlt"
@@ -1199,10 +1256,15 @@ cmd_add_mail_records() {
 
   log "Setze Mail-DNS-Records für ${domain}"
 
+  # mail.<domain> zeigt per AAAA direkt auf Mailcow (SMTP/IMAP laufen nicht
+  # über Traefik). Die reinen Web-Namen müssen dagegen auch per IPv6 bei
+  # Traefik landen — direkt bei Mailcow gäbe es nur das Zertifikat von
+  # MAIL_HOSTNAME, und z.B. der MTA-STS-Abruf über IPv6 scheiterte.
   for sub in mail autoconfig autodiscover webmail mta-sts; do
-    set_record "$zone" "$sub" "A"    "$PUBLIC_IPV4"
-    set_record "$zone" "$sub" "AAAA" "$MAILCOW_IPV6"
+    set_record "$zone" "$sub" "A" "$PUBLIC_IPV4"
   done
+  set_record "$zone" "mail" "AAAA" "$MAILCOW_IPV6"
+  mail_set_web_aaaa "$zone" "$domain"
 
   # MX zeigt immer auf MAIL_HOSTNAME, nicht auf mail.<domain>: Postfix liefert
   # nur das Zertifikat von MAIL_HOSTNAME aus. Ein abweichender MX-Name passt
@@ -1242,7 +1304,9 @@ cmd_add_mail_records() {
   set_record "$zone" "_smtp._tls" "TXT" \
     "\"v=TLSRPTv1; rua=mailto:tlsrpt@${domain}\""
 
-  set_record "$zone" "_autodiscover._tcp" "SRV" "0 1 443 mail.${domain}." 3600
+  # Ziel MAIL_HOSTNAME: dessen Zertifikat passt über IPv4 (Traefik) und IPv6
+  # (Mailcow direkt); mail.<domain> hätte über IPv6 das falsche Zertifikat
+  set_record "$zone" "_autodiscover._tcp" "SRV" "0 1 443 ${MAIL_HOSTNAME%.}." 3600
 
   # Individuelle Route pro Domain (wird in SAN-Route zusammengefasst, dient
   # rebuild_mailcow_san_route zugleich als Datenquelle fuer die SAN-Liste)
@@ -3429,6 +3493,7 @@ case "${1:-help}" in
   sync-split-dns)  shift; cmd_sync_split_dns "$@" ;;
   list-split-dns)  cmd_list_split_dns ;;
   hetzner-sync)    shift; cmd_hetzner_sync "$@" ;;
+  fix-mail-records) shift; cmd_fix_mail_records "$@" ;;
   notify-test)     cmd_notify_test ;;
   init-config)     shift; cmd_init_config "${1:-}" ;;
   help|--help|-h|*)
@@ -3567,6 +3632,13 @@ SPLIT-DNS (pfSense Unbound)
 
   list-split-dns
       Zeigt alle aktuellen Unbound Host Overrides in pfSense
+
+MAIL-KORREKTUR
+  fix-mail-records [--dry-run]
+      Einmalig für vor 0.11.3 angelegte Mail-Domains: setzt AAAA von
+      autoconfig/autodiscover/webmail/mta-sts auf Traefik (vorher Mailcow
+      direkt — über IPv6 falsches Zertifikat) und _autodiscover-SRV auf
+      MAIL_HOSTNAME.
 
 HETZNER SECONDARY DNS
   hetzner-sync [<domain>] [--dry-run]

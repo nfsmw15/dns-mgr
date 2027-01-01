@@ -5,6 +5,15 @@ Alle wichtigen Änderungen an dns-mgr werden in dieser Datei dokumentiert.
 Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 das Projekt folgt [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.3] - 2027-01-01
+
+### Behoben
+- **MTA-STS-Policy, Webmail und Autoconfig waren über IPv6 nicht erreichbar.** `add-mail` setzte die AAAA-Records von `autoconfig`, `autodiscover`, `webmail` und `mta-sts` auf `MAILCOW_IPV6`. Über IPv6 landeten diese Namen damit direkt bei Mailcow statt bei Traefik, und Mailcow hat nur das Zertifikat von `MAIL_HOSTNAME`. Live bestätigt: `mta-sts.stoffbluete.de` lieferte über IPv4 die Policy, über IPv6 das Zertifikat `CN=mail.nfsmw15.de` — wer die Policy per IPv6 holt (u.a. Google), bekam sie nicht, `mode: enforce` griff dort also nicht. Jetzt zeigen diese vier Namen per AAAA auf `TRAEFIK_IPV6`; nur `mail.<domain>` zeigt weiter auf Mailcow (SMTP/IMAP laufen nicht über Traefik).
+- `_autodiscover._tcp`-SRV zeigte auf `mail.<domain>` (über IPv6 falsches Zertifikat) — jetzt auf `MAIL_HOSTNAME`.
+
+### Hinzugefügt
+- `fix-mail-records [--dry-run]` korrigiert beides einmalig bei bestehenden Mail-Domains.
+
 ## [0.11.2] - 2027-01-01
 
 ### Geändert
